@@ -73,6 +73,10 @@ SUBSCRIPTION_LEGACY_SECRET_KEYS = config(
     cast=lambda v: [key.strip() for key in v.split(",") if key.strip()],
 )
 
+# Приватный server-to-server API для отдельного subscription service. Пустой секрет
+# полностью отключает API; административный JWT и JWT subscription secret сюда не передаются.
+SUBSCRIPTION_CONTROL_SECRET = config("SUBSCRIPTION_CONTROL_SECRET", default="")
+
 CUSTOM_TEMPLATES_DIRECTORY = config("CUSTOM_TEMPLATES_DIRECTORY", default=None)
 SUBSCRIPTION_PAGE_TEMPLATE = config("SUBSCRIPTION_PAGE_TEMPLATE", default="subscription/index.html")
 HOME_PAGE_TEMPLATE = config("HOME_PAGE_TEMPLATE", default="home/index.html")

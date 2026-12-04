@@ -13,6 +13,7 @@ from . import (
     node,
     settings,
     subscription,
+    subscription_control,
     system,
     user,
     user_template,
@@ -30,6 +31,7 @@ routers: list[APIRouter] = [
     node.router,
     settings.router,  # type: ignore[has-type]
     subscription.router,
+    subscription_control.router,
     system.router,
     user_template.router,
     user.router,
