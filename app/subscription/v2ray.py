@@ -787,9 +787,7 @@ class V2rayJsonConfig(str):
                 {
                     "address": address,
                     "port": port,
-                    "users": [
-                        {"id": id, "alterId": 0, "security": "auto"}
-                    ],
+                    "users": [{"id": id, "alterId": 0, "security": "auto"}],
                 }
             ]
         }

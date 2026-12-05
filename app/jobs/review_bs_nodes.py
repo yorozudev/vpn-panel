@@ -61,10 +61,7 @@ def review_bs_nodes():
 
         # Персональный 0 блокирует даже без строк расхода. А старые строки тоже
         # включаем в список: после rolling reset пользователь должен разблокироваться.
-        override_user_ids = {
-            uid
-            for (uid,) in db.query(User.id).filter(User.bs_monthly_limit.is_not(None)).all()
-        }
+        override_user_ids = {uid for (uid,) in db.query(User.id).filter(User.bs_monthly_limit.is_not(None)).all()}
         user_ids = list({r.user_id for r in usage_rows} | override_user_ids)
         stale_rows = (
             db.query(
@@ -92,9 +89,7 @@ def review_bs_nodes():
                     "personal_limit": r.bs_monthly_limit,
                     "bs_extra": r.bs_extra or 0,
                     "extra_period": r.bs_extra_period,
-                    "usage_period": bs_usage_period(
-                        r.bs_reset_strategy, r.bs_last_reset_at, r.created_at, now
-                    ),
+                    "usage_period": bs_usage_period(r.bs_reset_strategy, r.bs_last_reset_at, r.created_at, now),
                 }
                 for r in db.query(
                     User.id,

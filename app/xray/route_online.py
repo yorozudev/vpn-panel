@@ -10,9 +10,7 @@ from app.xray.device_credentials import parse_xray_identity
 Identity = tuple[str, int | None]
 
 _ACCESS_EMAIL_RE = re.compile(r"\bemail:\s*(?P<email>[^\s]+)")
-_ACCESS_ROUTE_RE = re.compile(
-    r"\[(?P<inbound>[^\]\s]+)\s*(?:>>|->)\s*(?P<outbound>[^\]\s]+)\]"
-)
+_ACCESS_ROUTE_RE = re.compile(r"\[(?P<inbound>[^\]\s]+)\s*(?:>>|->)\s*(?P<outbound>[^\]\s]+)\]")
 
 
 def identity_of(param: dict) -> Identity:
@@ -68,9 +66,7 @@ def build_routed_online(
     }
     routed: dict[int, set[Identity]] = defaultdict(set)
     unattributed: dict[int, set[Identity]] = defaultdict(set)
-    cascade_inbounds = {
-        (route["entry_node_id"], route["entry_inbound_tag"]) for route in entry_routes
-    }
+    cascade_inbounds = {(route["entry_node_id"], route["entry_inbound_tag"]) for route in entry_routes}
     route_map = {
         (route["entry_node_id"], route["entry_inbound_tag"], route["outbound_tag"]): route["exit_node_id"]
         for route in entry_routes
@@ -83,9 +79,7 @@ def build_routed_online(
         for identity in local.get(entry_id, set()):
             observation = observations.get((entry_id, identity))
             if observation:
-                exit_id = route_map.get(
-                    (entry_id, observation["inbound_tag"], observation["outbound_tag"])
-                )
+                exit_id = route_map.get((entry_id, observation["inbound_tag"], observation["outbound_tag"]))
                 if exit_id is not None:
                     routed[exit_id].add(identity)
                     continue

@@ -211,8 +211,7 @@ def record_bs_user_stats(params: list, node_id: int, consumption_factor: int = 1
             .all()
         )
         usage_periods = {
-            r.id: bs_usage_period(r.bs_reset_strategy, r.bs_last_reset_at, r.created_at, now)
-            for r in period_rows
+            r.id: bs_usage_period(r.bs_reset_strategy, r.bs_last_reset_at, r.created_at, now) for r in period_rows
         }
 
         # Одним запросом отбираем только тех, у кого период пула реально отстал:
@@ -313,10 +312,7 @@ def get_users_stats(api: XRayAPI):
         for stat in filter(attrgetter("value"), api.get_users_stats(reset=True, timeout=30)):
             uid, device_id = parse_xray_identity(stat.name)
             params[(uid, device_id)] += stat.value
-        return [
-            {"uid": uid, "device_id": device_id, "value": value}
-            for (uid, device_id), value in params.items()
-        ]
+        return [{"uid": uid, "device_id": device_id, "value": value} for (uid, device_id), value in params.items()]
     except xray_exc.XrayError:
         return []
 

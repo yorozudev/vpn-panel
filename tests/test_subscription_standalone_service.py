@@ -7,7 +7,6 @@ import sys
 import pytest
 import requests
 from fastapi.testclient import TestClient
-
 from subscription_service import control, settings
 from subscription_service.main import app
 
@@ -133,9 +132,7 @@ def test_control_failure_does_not_leak_panel_address(monkeypatch):
 
 def test_standalone_import_does_not_load_panel_database():
     env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(
-        ["/tmp/npvpn-test-deps", os.path.dirname(os.path.dirname(__file__))]
-    )
+    env["PYTHONPATH"] = os.pathsep.join(["/tmp/npvpn-test-deps", os.path.dirname(os.path.dirname(__file__))])
     code = (
         "import sys; import subscription_service.main; "
         "assert 'app.db' not in sys.modules; "

@@ -37,9 +37,7 @@ def expire_device_credentials(now: datetime | None = None) -> None:
         )
         for device in devices:
             current_expired = bool(
-                device.vless_uuid
-                and device.vless_uuid_expires_at is not None
-                and device.vless_uuid_expires_at <= now
+                device.vless_uuid and device.vless_uuid_expires_at is not None and device.vless_uuid_expires_at <= now
             )
             previous_expired = bool(
                 device.previous_vless_uuid

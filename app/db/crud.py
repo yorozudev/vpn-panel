@@ -933,7 +933,6 @@ def remove_users(db: Session, dbusers: list[User]):
     return
 
 
-
 def _bs_inbound_tags(db: Session) -> set[str]:
     """Теги inbounds, назначенные хотя бы одной БС-ноде."""
     return {
@@ -952,6 +951,7 @@ def _user_has_bs_access(db: Session, dbuser: User) -> bool:
         return False
     enabled_tags = {tag for tags in dbuser.inbounds.values() for tag in tags}
     return not bs_tags.isdisjoint(enabled_tags)
+
 
 def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
     """
@@ -1044,13 +1044,9 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
             else:
                 dbuser.status = UserStatus.expired
 
-    bs_access_granted = bool(
-        modify.inbounds and not bs_access_before and _user_has_bs_access(db, dbuser)
-    )
+    bs_access_granted = bool(modify.inbounds and not bs_access_before and _user_has_bs_access(db, dbuser))
     bs_renewed = bool(
-        status_before == UserStatus.expired
-        and dbuser.status == UserStatus.active
-        and _user_has_bs_access(db, dbuser)
+        status_before == UserStatus.expired and dbuser.status == UserStatus.active and _user_has_bs_access(db, dbuser)
     )
     if bs_access_granted or bs_renewed:
         # Новый период начинается при первой выдаче БС-доступа либо при реальном
@@ -2463,11 +2459,7 @@ def get_bs_state(db: Session, dbuser: User) -> dict[str, int]:
     yyyymm = period_keys(now)
     usage_period = bs_usage_period(dbuser.bs_reset_strategy, dbuser.bs_last_reset_at, dbuser.created_at, now)
     monthly_used = get_bs_usage_totals(db, user_id, usage_period)
-    monthly_limit = (
-        int(dbuser.bs_monthly_limit)
-        if dbuser.bs_monthly_limit is not None
-        else get_bs_monthly_limit(db)
-    )
+    monthly_limit = int(dbuser.bs_monthly_limit) if dbuser.bs_monthly_limit is not None else get_bs_monthly_limit(db)
     pool = normalize_bs_extra_period(db, user_id, monthly_limit, yyyymm, persist=False)
     return {
         "monthly_used": monthly_used,
@@ -2503,11 +2495,7 @@ def set_user_bs_extra_amount(db: Session, dbuser: User, extra_bytes: int) -> Non
     from app.xray.bs_limit import period_keys
 
     user_id = cast(int, dbuser.id)
-    monthly_limit = (
-        int(dbuser.bs_monthly_limit)
-        if dbuser.bs_monthly_limit is not None
-        else get_bs_monthly_limit(db)
-    )
+    monthly_limit = int(dbuser.bs_monthly_limit) if dbuser.bs_monthly_limit is not None else get_bs_monthly_limit(db)
     yyyymm = period_keys(datetime.utcnow())
     if not monthly_limit:
         if extra_bytes:
@@ -2526,11 +2514,7 @@ def set_user_bs_limit_total(db: Session, dbuser: User, limit_total: int) -> None
     from app.xray.bs_limit import period_keys
 
     user_id = cast(int, dbuser.id)
-    monthly_limit = (
-        int(dbuser.bs_monthly_limit)
-        if dbuser.bs_monthly_limit is not None
-        else get_bs_monthly_limit(db)
-    )
+    monthly_limit = int(dbuser.bs_monthly_limit) if dbuser.bs_monthly_limit is not None else get_bs_monthly_limit(db)
     yyyymm = period_keys(datetime.utcnow())
     if not monthly_limit:
         if limit_total:
@@ -2604,9 +2588,7 @@ def modify_user_bs_extra(
         from app.services.panel_settings import get_bs_monthly_limit
 
         monthly_limit = (
-            int(dbuser.bs_monthly_limit)
-            if dbuser.bs_monthly_limit is not None
-            else get_bs_monthly_limit(db)
+            int(dbuser.bs_monthly_limit) if dbuser.bs_monthly_limit is not None else get_bs_monthly_limit(db)
         )
         yyyymm = period_keys(datetime.utcnow())
         # Сначала перенос за прошлый месяц, потом покупка — иначе докупка легла бы

@@ -25,23 +25,15 @@ def resolve_pay_url(bot_settings: dict) -> str:
         return ""
     return value
 
+
 def user_has_bs_access(db: Session, dbuser) -> bool:
     nodes = crud.get_nodes(db)
-    bs_node_ids = {
-        node.id
-        for node in nodes
-        if node.is_bs
-    }
+    bs_node_ids = {node.id for node in nodes if node.is_bs}
 
     if not bs_node_ids:
         return False
 
-    bs_inbound_tags = {
-        inbound.tag
-        for node in nodes
-        if node.id in bs_node_ids
-        for inbound in node.inbounds
-    }
+    bs_inbound_tags = {inbound.tag for node in nodes if node.id in bs_node_ids for inbound in node.inbounds}
 
     # Если БС является exit-нодой каскада, пользователю нужен
     # entry_inbound_tag соответствующей entry-ноды.
@@ -50,11 +42,7 @@ def user_has_bs_access(db: Session, dbuser) -> bool:
             if route.exit_node_id in bs_node_ids:
                 bs_inbound_tags.add(route.entry_inbound_tag)
 
-    user_inbound_tags = {
-        tag
-        for tags in (dbuser.inbounds or {}).values()
-        for tag in tags
-    }
+    user_inbound_tags = {tag for tags in (dbuser.inbounds or {}).values() for tag in tags}
 
     return not bs_inbound_tags.isdisjoint(user_inbound_tags)
 

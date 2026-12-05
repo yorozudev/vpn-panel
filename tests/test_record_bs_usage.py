@@ -1034,13 +1034,16 @@ def test_personal_bs_pool_is_not_carried_to_next_month(db):
     dbuser = db.query(User).filter(User.id == USER_ID).one()
     assert dbuser.bs_monthly_limit_total == 5 * GB
     assert dbuser.bs_extra_effective == 0
-    assert crud.normalize_bs_extra_period(
-        db,
-        USER_ID,
-        5 * GB,
-        period_keys(datetime.utcnow()),
-        persist=True,
-    ) == 0
+    assert (
+        crud.normalize_bs_extra_period(
+            db,
+            USER_ID,
+            5 * GB,
+            period_keys(datetime.utcnow()),
+            persist=True,
+        )
+        == 0
+    )
     db.expire_all()
     assert db.query(User).filter(User.id == USER_ID).one().bs_extra == 0
 

@@ -102,9 +102,7 @@ def test_direct_and_cascade_identity_on_mixed_exit_is_deduplicated():
 
 def test_non_cascade_inbound_on_mixed_entry_is_not_unattributed():
     active = param(42, 101)
-    observations = {
-        (1, ("42", 101)): {"inbound_tag": "DIRECT_IN", "outbound_tag": "DIRECT"}
-    }
+    observations = {(1, ("42", 101)): {"inbound_tag": "DIRECT_IN", "outbound_tag": "DIRECT"}}
     result = build_routed_online_counts({1: [active]}, set(), [route(1, 2, "ENTRY")], observations)
     assert result[1]["unattributed_devices"] == 0
 
@@ -129,12 +127,15 @@ def test_online_details_expose_deduplicated_identities_for_entry_and_exit():
         {"uid": "42", "device_id": 102},
     ]
     assert result[2]["identities"] == result[1]["identities"]
-    assert "identities" not in build_routed_online_counts(
-        {1: [first], 2: []},
-        set(),
-        [route(1, 2, "ENTRY")],
-        observation(first, 2, "ENTRY"),
-    )[1]
+    assert (
+        "identities"
+        not in build_routed_online_counts(
+            {1: [first], 2: []},
+            set(),
+            [route(1, 2, "ENTRY")],
+            observation(first, 2, "ENTRY"),
+        )[1]
+    )
 
 
 def test_entry_config_enables_access_log_only_on_entry():

@@ -59,8 +59,8 @@ def test_bs_reset_strategy_migration_preserves_current_usage():
         with Operations.context(context):
             migration.downgrade()
         assert "bs_reset_strategy" not in {column["name"] for column in sa.inspect(connection).get_columns("users")}
-        periods = connection.execute(
-            sa.text("SELECT monthly_period FROM node_user_bs_usage ORDER BY id")
-        ).scalars().all()
+        periods = (
+            connection.execute(sa.text("SELECT monthly_period FROM node_user_bs_usage ORDER BY id")).scalars().all()
+        )
         assert periods == [current_month, "2000-01"]
         assert connection.execute(sa.text("SELECT monthly_used FROM node_user_bs_usage WHERE id = 1")).scalar() == 12345

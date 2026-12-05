@@ -81,17 +81,19 @@ def test_redis_snapshot_stores_only_ids_and_marks_failed_collection_unavailable(
     monkeypatch.setattr(node_realtime, "_redis", redis)
     monkeypatch.setattr(node_realtime, "_now", lambda: "2026-11-16T12:00:00+00:00")
 
-    node_realtime.set_nodes_online({
-        2: {
-            "online_users": 1,
-            "online_devices": 1,
-            "legacy_online_users": 0,
-            "unattributed_users": 0,
-            "unattributed_devices": 0,
-            "identities": [{"uid": "42", "device_id": 101}],
-        },
-        3: None,
-    })
+    node_realtime.set_nodes_online(
+        {
+            2: {
+                "online_users": 1,
+                "online_devices": 1,
+                "legacy_online_users": 0,
+                "unattributed_users": 0,
+                "unattributed_devices": 0,
+                "identities": [{"uid": "42", "device_id": 101}],
+            },
+            3: None,
+        }
+    )
 
     assert node_realtime.get_node_online_identities(2) == {
         "available": True,

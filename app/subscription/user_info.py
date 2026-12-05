@@ -83,9 +83,7 @@ def _apply_device_vless_credential(
         dbdevice.vless_config_delivered_at = datetime.utcnow()
         db.commit()
     device_proxy = vless_proxy.model_copy(update={"id": UUID(credential)})
-    return user.model_copy(
-        update={"proxies": {**user.proxies, ProxyTypes.VLESS: device_proxy}}
-    )
+    return user.model_copy(update={"proxies": {**user.proxies, ProxyTypes.VLESS: device_proxy}})
 
 
 def resolve_device_limit_subscription_state(

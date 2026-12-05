@@ -302,9 +302,7 @@ def test_startup_config_restores_active_devices_and_skips_revoked(db, monkeypatc
     db.commit()
     migrated_clients = config.include_db_users().get_inbound("VLESS_TCP_REALITY")["settings"]["clients"]
     assert "42.device_user" not in {client["email"] for client in migrated_clients}
-    assert active_device.id in {
-        parse_xray_identity(client["email"])[1] for client in migrated_clients
-    }
+    assert active_device.id in {parse_xray_identity(client["email"])[1] for client in migrated_clients}
 
 
 def test_migration_job_disables_ready_user_and_removes_only_legacy(db, monkeypatch):

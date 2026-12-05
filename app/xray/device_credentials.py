@@ -32,9 +32,7 @@ def active_device_credentials(device, now: datetime) -> list[tuple[str, bool]]:
     if device.status != "active":
         return []
     credentials = []
-    if device.vless_uuid and (
-        device.vless_uuid_expires_at is None or device.vless_uuid_expires_at > now
-    ):
+    if device.vless_uuid and (device.vless_uuid_expires_at is None or device.vless_uuid_expires_at > now):
         credentials.append((device.vless_uuid, False))
     if (
         device.previous_vless_uuid

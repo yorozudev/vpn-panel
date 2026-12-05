@@ -3,8 +3,6 @@
 Без зависимостей от БД/окружения — тестируются как cascade_config/inbound_filter.
 """
 
-
-
 BS_RESET_STRATEGY_TO_DAYS = {
     "day": 1,
     "week": 7,

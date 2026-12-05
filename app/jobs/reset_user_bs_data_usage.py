@@ -19,12 +19,7 @@ def reset_user_bs_data_usage():
     yyyymm = period_keys(now)
     with GetDB() as db:
         monthly_limit = get_bs_monthly_limit(db)
-        users = (
-            db.query(User)
-            .filter(User.status.in_((UserStatus.active, UserStatus.limited)))
-            .order_by(User.id)
-            .all()
-        )
+        users = db.query(User).filter(User.status.in_((UserStatus.active, UserStatus.limited))).order_by(User.id).all()
         for user in users:
             if not bs_reset_due(user.bs_reset_strategy, user.bs_last_reset_at, user.created_at, now):
                 continue

@@ -408,7 +408,6 @@ class User(Base):
         )
 
 
-
 class PanelDeliveryReceipt(Base):
     """Подтверждает единственное применение неидемпотентного panel-delivery шага."""
 
@@ -420,6 +419,7 @@ class PanelDeliveryReceipt(Base):
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
     user = relationship("User", passive_deletes=True)
+
 
 class UserDevice(Base):
     __tablename__ = "user_devices"

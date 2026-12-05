@@ -200,7 +200,11 @@ def test_startup_config_restores_current_and_grace_but_not_expired(db, monkeypat
 
     clients = config.include_db_users().get_inbound("VLESS_TCP_REALITY")["settings"]["clients"]
     by_email = {client["email"]: client for client in clients}
-    current_email = next(email for email in by_email if email.endswith(".ttl_user") and ".previous." not in email and email.startswith("42.d"))
+    current_email = next(
+        email
+        for email in by_email
+        if email.endswith(".ttl_user") and ".previous." not in email and email.startswith("42.d")
+    )
     previous_email = previous_device_email(42, device.id, "ttl_user")
 
     assert by_email[current_email]["id"] == current

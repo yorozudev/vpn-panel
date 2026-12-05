@@ -48,10 +48,12 @@ def record_route_observations(entry_node_id: int, lines: list[str]) -> None:
                 identity = (item["uid"], item["device_id"])
                 pipe.set(
                     _route_key(entry_node_id, identity),
-                    json.dumps({
-                        "inbound_tag": item["inbound_tag"],
-                        "outbound_tag": item["outbound_tag"],
-                    }),
+                    json.dumps(
+                        {
+                            "inbound_tag": item["inbound_tag"],
+                            "outbound_tag": item["outbound_tag"],
+                        }
+                    ),
                     ex=REALTIME_ROUTE_TTL,
                 )
             pipe.execute()
@@ -93,13 +95,17 @@ def set_nodes_online(values: dict[int, dict | None]) -> None:
         with _redis.pipeline() as pipe:
             for node_id, value in values.items():
                 measured_at = _now()
-                payload = value if value is not None else {
-                    "online_users": None,
-                    "online_devices": None,
-                    "legacy_online_users": None,
-                    "unattributed_users": None,
-                    "unattributed_devices": None,
-                }
+                payload = (
+                    value
+                    if value is not None
+                    else {
+                        "online_users": None,
+                        "online_devices": None,
+                        "legacy_online_users": None,
+                        "unattributed_users": None,
+                        "unattributed_devices": None,
+                    }
+                )
                 identities = [] if value is None else value.get("identities", [])
                 counters = {key: count for key, count in payload.items() if key != "identities"}
                 pipe.set(
@@ -112,11 +118,13 @@ def set_nodes_online(values: dict[int, dict | None]) -> None:
                 # лишь при открытии списка администратором.
                 pipe.set(
                     _online_details_key(node_id),
-                    json.dumps({
-                        "available": value is not None,
-                        "identities": identities,
-                        "measured_at": measured_at,
-                    }),
+                    json.dumps(
+                        {
+                            "available": value is not None,
+                            "identities": identities,
+                            "measured_at": measured_at,
+                        }
+                    ),
                     ex=REALTIME_ONLINE_TTL,
                 )
             pipe.execute()
