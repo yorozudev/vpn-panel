@@ -1359,6 +1359,92 @@ def test_non_bs_inbound_and_unrelated_update_do_not_restart_period(db, monkeypat
     assert user.bs_last_reset_at == old_anchor
 
 
+def test_expired_renewal_with_enabled_bs_starts_new_period(db, monkeypatch):
+    from datetime import timedelta
+
+    from app.db import crud
+    from app.models.proxy import ProxyTypes
+    from app.models.user import UserModify, UserStatus
+
+    user = _bs_user_with_inbound(db, monkeypatch)
+    crud.update_user(
+        db,
+        user,
+        UserModify(proxies={ProxyTypes.VLESS: {}}, inbounds={ProxyTypes.VLESS: ["bs-vless"]}),
+    )
+    old_anchor = datetime.utcnow() - timedelta(days=10)
+    user.status = UserStatus.expired
+    user.bs_last_reset_at = old_anchor
+    user.bs_extra = 7 * GB
+    db.add(NodeUserBsUsage(user_id=USER_ID, node_id=NODE_ID, monthly_used=123, monthly_period="old"))
+    db.commit()
+
+    updated = crud.update_user(
+        db,
+        user,
+        UserModify(proxies={}, expire=int((datetime.utcnow() + timedelta(days=30)).timestamp())),
+    )
+
+    assert updated.status == UserStatus.active
+    assert updated.bs_last_reset_at > old_anchor
+    assert updated.bs_extra == 0
+    assert db.query(NodeUserBsUsage).filter(NodeUserBsUsage.user_id == USER_ID).count() == 0
+
+
+def test_active_renewal_with_enabled_bs_keeps_current_period(db, monkeypatch):
+    from datetime import timedelta
+
+    from app.db import crud
+    from app.models.proxy import ProxyTypes
+    from app.models.user import UserModify, UserStatus
+
+    user = _bs_user_with_inbound(db, monkeypatch)
+    crud.update_user(
+        db,
+        user,
+        UserModify(proxies={ProxyTypes.VLESS: {}}, inbounds={ProxyTypes.VLESS: ["bs-vless"]}),
+    )
+    old_anchor = datetime.utcnow() - timedelta(days=10)
+    user.status = UserStatus.active
+    user.bs_last_reset_at = old_anchor
+    user.bs_extra = 7 * GB
+    db.commit()
+
+    updated = crud.update_user(
+        db,
+        user,
+        UserModify(proxies={}, expire=int((datetime.utcnow() + timedelta(days=30)).timestamp())),
+    )
+
+    assert updated.status == UserStatus.active
+    assert updated.bs_last_reset_at == old_anchor
+    assert updated.bs_extra == 7 * GB
+
+
+def test_expired_renewal_without_bs_does_not_start_period(db):
+    from datetime import timedelta
+
+    from app.db import crud
+    from app.models.user import UserModify, UserStatus
+
+    user = db.query(User).filter(User.id == USER_ID).one()
+    old_anchor = datetime.utcnow() - timedelta(days=10)
+    user.status = UserStatus.expired
+    user.bs_last_reset_at = old_anchor
+    user.bs_extra = 7 * GB
+    db.commit()
+
+    updated = crud.update_user(
+        db,
+        user,
+        UserModify(proxies={}, expire=int((datetime.utcnow() + timedelta(days=30)).timestamp())),
+    )
+
+    assert updated.status == UserStatus.active
+    assert updated.bs_last_reset_at == old_anchor
+    assert updated.bs_extra == 7 * GB
+
+
 def test_global_extra_expires_on_individual_rolling_reset(db, monkeypatch):
     from contextlib import nullcontext
     from datetime import timedelta

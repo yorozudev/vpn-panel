@@ -973,6 +973,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
     # БС-период начинается с фактической выдачи доступа, а не с покупки/создания
     # пользователя. Важен переход "ни одного БС-inbound -> хотя бы один": добавление
     # второй БС-ноды не должно обнулять расход в уже идущем периоде.
+    status_before = dbuser.status
     bs_access_before = _user_has_bs_access(db, dbuser) if modify.inbounds else False
 
     added_proxies: dict[ProxyTypes, Proxy] = {}
@@ -995,17 +996,6 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
             ).first() or added_proxies.get(proxy_type)
             if dbproxy:
                 dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag) for tag in tags]
-
-    if modify.inbounds and not bs_access_before and _user_has_bs_access(db, dbuser):
-        # Без промежуточного commit: весь update, новый anchor и очистка старых
-        # счётчиков должны примениться одной транзакцией. Докупка прошлого доступа
-        # в новый БС-период не переносится; явно переданный bs_extra ниже будет
-        # установлен уже для нового периода.
-        started_at = datetime.utcnow().replace(microsecond=0)
-        db.query(NodeUserBsUsage).filter(NodeUserBsUsage.user_id == dbuser.id).delete(synchronize_session=False)
-        dbuser.bs_last_reset_at = started_at
-        dbuser.bs_extra = 0
-        dbuser.bs_extra_period = started_at.strftime("%Y-%m")
 
     if modify.status is not None:
         dbuser.status = modify.status
@@ -1053,6 +1043,25 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
                             delete_notification_reminder(db, reminder)
             else:
                 dbuser.status = UserStatus.expired
+
+    bs_access_granted = bool(
+        modify.inbounds and not bs_access_before and _user_has_bs_access(db, dbuser)
+    )
+    bs_renewed = bool(
+        status_before == UserStatus.expired
+        and dbuser.status == UserStatus.active
+        and _user_has_bs_access(db, dbuser)
+    )
+    if bs_access_granted or bs_renewed:
+        # Новый период начинается при первой выдаче БС-доступа либо при реальном
+        # продлении expired -> active, даже если inbound остался включённым. Без
+        # промежуточного commit: update, anchor и очистка счётчиков атомарны.
+        # Явно переданный bs_extra ниже установится уже для нового периода.
+        started_at = datetime.utcnow().replace(microsecond=0)
+        db.query(NodeUserBsUsage).filter(NodeUserBsUsage.user_id == dbuser.id).delete(synchronize_session=False)
+        dbuser.bs_last_reset_at = started_at
+        dbuser.bs_extra = 0
+        dbuser.bs_extra_period = started_at.strftime("%Y-%m")
 
     if modify.note is not None:
         dbuser.note = modify.note or None
