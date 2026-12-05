@@ -2,9 +2,9 @@ name: Build
 
 on:
   push:
-    branches: [master, dev]
+    branches: [dev-test]
     tags: ["v*.*.*"]
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   build-docker-image:
@@ -23,12 +23,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -40,15 +34,9 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/panel
-            ghcr.io/${{ github.repository_owner }}/panel
-          # type=match, а не type=semver: релизные теги идут по CalVer
-          # (vYYYY.MM.DD, хотфикс vYYYY.MM.DD.N), а semver-парсер такой тег
-          # отбрасывает из-за ведущего нуля в месяце. См. docs/releases.md.
+          images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=branch
-            type=ref,event=pr
             type=match,pattern=v(.*),group=1
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
