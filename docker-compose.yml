@@ -1,6 +1,6 @@
 services:
   marzban:
-    image: npvpn/panel:latest
+    image: ghcr.io/yorozudev/vpn-panel:latest
     restart: always
     env_file: .env
     network_mode: host
