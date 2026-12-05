@@ -165,6 +165,7 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
 
     monkeypatch.setattr(page, "resolve_bot_settings", lambda _dbuser: {"bot_url": "", **CHAT, **TG})
     monkeypatch.setattr(page.crud, "get_user_active_devices", lambda *_a: [])
+    monkeypatch.setattr(page, "user_has_bs_access", lambda *_a: False)
     monkeypatch.setattr(page.crud, "get_global_setting", lambda *_a: None)
     monkeypatch.setattr(page, "devices_json", lambda _d: "[]")
     monkeypatch.setattr(page.UserResponse, "model_validate", classmethod(lambda _cls, obj: obj))
