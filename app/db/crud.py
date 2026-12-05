@@ -5,7 +5,7 @@ Functions for managing proxy hosts, users, user templates, nodes, and administra
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Literal, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -33,6 +33,7 @@ from app.db.models import (
     NodeUserUsage,
     NodeWeightSnapshot,
     NotificationReminder,
+    PanelDeliveryReceipt,
     Proxy,
     ProxyHost,
     ProxyInbound,
@@ -45,6 +46,7 @@ from app.db.models import (
     UserUsageResetLogs,
     host_bot_association,
     master_inbounds_association,
+    node_inbounds_association,
 )
 from app.models.admin import AdminCreate, AdminModify, AdminPartialModify
 from app.models.bot import apply_bot_settings_fallback
@@ -931,6 +933,26 @@ def remove_users(db: Session, dbusers: list[User]):
     return
 
 
+
+def _bs_inbound_tags(db: Session) -> set[str]:
+    """Теги inbounds, назначенные хотя бы одной БС-ноде."""
+    return {
+        tag
+        for (tag,) in db.query(node_inbounds_association.c.inbound_tag)
+        .join(Node, Node.id == node_inbounds_association.c.node_id)
+        .filter(Node.is_bs.is_(True))
+        .all()
+    }
+
+
+def _user_has_bs_access(db: Session, dbuser: User) -> bool:
+    """Есть ли у пользователя включённый inbound хотя бы одной БС-ноды."""
+    bs_tags = _bs_inbound_tags(db)
+    if not bs_tags:
+        return False
+    enabled_tags = {tag for tags in dbuser.inbounds.values() for tag in tags}
+    return not bs_tags.isdisjoint(enabled_tags)
+
 def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
     """
     Updates a user with new details.
@@ -947,6 +969,11 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
         raise ValueError("Нельзя задать bs_extra и bs_limit_total одновременно")
     if "bs_monthly_limit" in modify.model_fields_set and modify.bs_limit_total is not None:
         raise ValueError("Нельзя менять персональный БС-лимит вместе с bs_limit_total")
+
+    # БС-период начинается с фактической выдачи доступа, а не с покупки/создания
+    # пользователя. Важен переход "ни одного БС-inbound -> хотя бы один": добавление
+    # второй БС-ноды не должно обнулять расход в уже идущем периоде.
+    bs_access_before = _user_has_bs_access(db, dbuser) if modify.inbounds else False
 
     added_proxies: dict[ProxyTypes, Proxy] = {}
     if modify.proxies:
@@ -968,6 +995,17 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
             ).first() or added_proxies.get(proxy_type)
             if dbproxy:
                 dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag) for tag in tags]
+
+    if modify.inbounds and not bs_access_before and _user_has_bs_access(db, dbuser):
+        # Без промежуточного commit: весь update, новый anchor и очистка старых
+        # счётчиков должны примениться одной транзакцией. Докупка прошлого доступа
+        # в новый БС-период не переносится; явно переданный bs_extra ниже будет
+        # установлен уже для нового периода.
+        started_at = datetime.utcnow().replace(microsecond=0)
+        db.query(NodeUserBsUsage).filter(NodeUserBsUsage.user_id == dbuser.id).delete(synchronize_session=False)
+        dbuser.bs_last_reset_at = started_at
+        dbuser.bs_extra = 0
+        dbuser.bs_extra_period = started_at.strftime("%Y-%m")
 
     if modify.status is not None:
         dbuser.status = modify.status
@@ -2384,8 +2422,6 @@ def normalize_bs_extra_period(db: Session, user_id: int, monthly_limit: int, yyy
     берёт, но уже загруженный в identity map инстанс не перезаписывает, и под локом
     мы бы увидели снимок пула на начало HTTP-запроса вместо актуального значения.
     """
-    from app.xray.bs_limit import carry_over_pool
-
     stmt = select(User.bs_extra, User.bs_extra_period, User.bs_monthly_limit).where(User.id == user_id)
     if persist:
         stmt = stmt.with_for_update()
@@ -2399,11 +2435,10 @@ def normalize_bs_extra_period(db: Session, user_id: int, monthly_limit: int, yyy
     if not period or period >= yyyymm:
         return pool
 
-    new_pool = (
-        0
-        if row.bs_monthly_limit is not None
-        else carry_over_pool(pool, get_bs_usage_totals_stale(db, user_id, yyyymm, period), monthly_limit)
-    )
+    # У глобальной докупки нет календарного carry-over: она остаётся неизменной
+    # до индивидуального rolling reset, который сам обнуляет её. Здесь лишь
+    # обновляем служебную метку, чтобы старые writer'ы не делали лишнюю работу.
+    new_pool = 0 if row.bs_monthly_limit is not None else pool
     if persist:
         db.execute(update(User).where(User.id == user_id).values(bs_extra=new_pool, bs_extra_period=yyyymm))
     return new_pool
@@ -2514,7 +2549,14 @@ def reset_user_bs_extra_pool(db: Session, dbuser: User, *, commit: bool = True) 
     return dbuser
 
 
-def modify_user_bs_extra(db: Session, dbuser: User, *, delta_bytes: int | None = None, reset: bool = False) -> User:
+def modify_user_bs_extra(
+    db: Session,
+    dbuser: User,
+    *,
+    delta_bytes: int | None = None,
+    reset: bool = False,
+    operation_id: UUID | None = None,
+) -> User:
     """Инкремент или сброс купленного БС-пула (bs_extra)."""
     from app.xray.bs_limit import period_keys
 
@@ -2528,6 +2570,28 @@ def modify_user_bs_extra(db: Session, dbuser: User, *, delta_bytes: int | None =
             return dbuser
         return reset_user_bs_extra_pool(db, dbuser)
     elif delta_bytes is not None:
+        if operation_id is not None:
+            # Блокировка пользователя до receipt-FK сериализует параллельные покупки
+            # и предотвращает lock-upgrade deadlock на MySQL.
+            db.execute(select(User.id).where(User.id == dbuser.id).with_for_update())
+            receipt = PanelDeliveryReceipt(
+                operation_id=str(operation_id),
+                user_id=cast(int, dbuser.id),
+                delta_bytes=int(delta_bytes),
+            )
+            try:
+                with db.begin_nested():
+                    db.add(receipt)
+                    db.flush()
+            except IntegrityError:
+                previous = db.get(PanelDeliveryReceipt, str(operation_id), with_for_update=True)
+                if previous is None:
+                    raise
+                if previous.user_id != dbuser.id or previous.delta_bytes != int(delta_bytes):
+                    raise ValueError("operation_id is already bound to another bs-extra change")
+                db.refresh(dbuser, with_for_update=True)
+                return dbuser
+
         from app.services.panel_settings import get_bs_monthly_limit
 
         monthly_limit = (

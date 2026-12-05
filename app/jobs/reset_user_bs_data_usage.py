@@ -1,7 +1,7 @@
 """Независимый rolling reset базового БС-расхода.
 
-Календарный пул bs_extra сначала нормализуется по старым счётчикам, затем они
-удаляются. Так смена BS-периода не может ни обнулить докупку, ни списать её дважды.
+Глобальный bs_extra действует только до этого сброса: остаток не переносится.
+Персональные тарифы сохраняют свою прежнюю календарную нормализацию.
 """
 
 from datetime import datetime
@@ -29,10 +29,13 @@ def reset_user_bs_data_usage():
             if not bs_reset_due(user.bs_reset_strategy, user.bs_last_reset_at, user.created_at, now):
                 continue
 
-            base_limit = user.bs_monthly_limit if user.bs_monthly_limit is not None else monthly_limit
-            # До удаления строк: глобальная докупка переносит только расход сверх
-            # базы, персональная докупка по-прежнему живёт один календарный месяц.
-            crud.normalize_bs_extra_period(db, user.id, int(base_limit or 0), yyyymm, persist=True)
+            if user.bs_monthly_limit is None:
+                # Никакого carry-over: в новом индивидуальном периоде остаётся
+                # только базовый глобальный лимит.
+                user.bs_extra = 0
+                user.bs_extra_period = yyyymm
+            else:
+                crud.normalize_bs_extra_period(db, user.id, int(monthly_limit or 0), yyyymm, persist=True)
             crud.reset_user_bs_usage(db, user, now)
             logger.info('User BS data usage reset for User "%s"', user.username)
 

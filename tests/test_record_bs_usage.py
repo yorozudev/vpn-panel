@@ -281,7 +281,7 @@ def test_normalize_is_noop_when_period_is_null(db):
     assert crud.normalize_bs_extra_period(db, USER_ID, 3 * GB, now, persist=False) == 10 * GB
 
 
-def test_normalize_subtracts_previous_month_overflow(db):
+def test_normalize_does_not_carry_global_pool_by_calendar(db):
     from app.db import crud
 
     now = period_keys(datetime.utcnow())
@@ -291,7 +291,7 @@ def test_normalize_subtracts_previous_month_overflow(db):
     db.add(NodeUserBsUsage(user_id=USER_ID, node_id=NODE_ID, monthly_used=8 * GB, monthly_period="2000-01"))
     db.commit()
 
-    assert crud.normalize_bs_extra_period(db, USER_ID, 3 * GB, now, persist=False) == 5 * GB
+    assert crud.normalize_bs_extra_period(db, USER_ID, 3 * GB, now, persist=False) == 10 * GB
 
 
 def test_normalize_is_noop_when_period_is_in_the_future(db):
@@ -330,7 +330,7 @@ def test_normalize_persists_pool_and_period(db):
     db.expire_all()
 
     user = db.query(User).filter(User.id == USER_ID).one()
-    assert user.bs_extra == 5 * GB
+    assert user.bs_extra == 10 * GB
     assert user.bs_extra_period == now
 
 
@@ -461,7 +461,7 @@ def test_tick_within_month_does_not_touch_pool_rows(db, patched_getdb, monkeypat
     assert bs_usage(db).monthly_used == 4 * GB
 
 
-def test_tick_in_new_month_carries_pool_over_once(db, patched_getdb):
+def test_calendar_month_tick_does_not_change_global_pool(db, patched_getdb):
     now = period_keys(datetime.utcnow())
     user = _bot_with_limit(db, 3 * GB)
     user.bs_extra = 10 * GB
@@ -474,8 +474,8 @@ def test_tick_in_new_month_carries_pool_over_once(db, patched_getdb):
     db.expire_all()
 
     user = db.query(User).filter(User.id == USER_ID).one()
-    assert user.bs_extra == 5 * GB  # вычли ровно перерасход прошлого месяца, второй тик — no-op
-    assert user.bs_extra_period == now
+    assert user.bs_extra == 10 * GB
+    assert user.bs_extra_period == "2000-01"
     assert bs_usage(db).monthly_used == 2 * GB
 
 
@@ -493,8 +493,8 @@ def test_user_bs_traffic_summary_keeps_contract_and_stable_ceiling(db):
     assert set(summary) == {"monthly_used", "monthly_limit", "monthly_limit_with_extra", "extra_bytes"}
     assert summary["monthly_used"] == 0  # прошлый месяц в текущий агрегат не входит
     assert summary["monthly_limit"] == 3 * GB
-    assert summary["extra_bytes"] == 5 * GB  # пул нормализован переносом
-    assert summary["monthly_limit_with_extra"] == 8 * GB
+    assert summary["extra_bytes"] == 10 * GB
+    assert summary["monthly_limit_with_extra"] == 13 * GB
 
 
 def test_bs_monthly_limit_total_uses_normalized_pool(db):
@@ -504,7 +504,7 @@ def test_bs_monthly_limit_total_uses_normalized_pool(db):
     db.add(NodeUserBsUsage(user_id=USER_ID, node_id=NODE_ID, monthly_used=8 * GB, monthly_period="2000-01"))
     db.commit()
 
-    assert db.query(User).filter(User.id == USER_ID).one().bs_monthly_limit_total == 8 * GB
+    assert db.query(User).filter(User.id == USER_ID).one().bs_monthly_limit_total == 13 * GB
 
 
 def test_bs_monthly_limit_total_does_not_query_within_month(db):
@@ -557,7 +557,7 @@ def test_purchase_normalizes_stale_period_before_increment(db):
     db.expire_all()
 
     user = db.query(User).filter(User.id == USER_ID).one()
-    assert user.bs_extra == 25 * GB  # 10 − 5 перерасхода прошлого месяца + 20 купленных
+    assert user.bs_extra == 30 * GB
     assert user.bs_extra_period == now
 
 
@@ -623,8 +623,8 @@ def test_bs_extra_effective_uses_normalized_pool(db):
     db.commit()
 
     dbuser = db.query(User).filter(User.id == USER_ID).one()
-    assert dbuser.bs_extra_effective == 5 * GB
-    assert dbuser.bs_monthly_limit_total == 8 * GB
+    assert dbuser.bs_extra_effective == 10 * GB
+    assert dbuser.bs_monthly_limit_total == 13 * GB
 
 
 def test_update_user_sets_bs_extra_amount(db):
@@ -1202,9 +1202,9 @@ def test_current_rolling_usage_is_charged_against_stale_calendar_extra(db):
     db.expire_all()
 
     user = db.query(User).filter(User.id == USER_ID).one()
-    assert user.bs_extra_effective == 5 * GB
+    assert user.bs_extra_effective == 10 * GB
     assert user.bs_monthly_used == 8 * GB
-    assert user.bs_monthly_limit_total == 8 * GB
+    assert user.bs_monthly_limit_total == 13 * GB
 
 
 def test_update_user_changes_only_bs_strategy_and_keeps_anchor(db):
@@ -1297,3 +1297,86 @@ def test_review_bs_nodes_uses_each_users_current_rolling_period(db, monkeypatch)
 
     blocked_ids = {uid for (uid,) in db.query(NodeUserBlock.user_id).all()}
     assert blocked_ids == {USER_ID}
+
+
+def _bs_user_with_inbound(db, monkeypatch):
+    from app import xray
+    from app.db.models import ProxyInbound
+    from app.models.proxy import ProxyTypes
+
+    inbound = ProxyInbound(tag="bs-vless")
+    node = db.query(Node).filter(Node.id == NODE_ID).one()
+    node.inbounds = [inbound]
+    user = db.query(User).filter(User.id == USER_ID).one()
+    user.proxies = [Proxy(type=ProxyTypes.VLESS, settings={}, excluded_inbounds=[inbound])]
+    db.commit()
+    config = types.SimpleNamespace(
+        inbounds_by_protocol={ProxyTypes.VLESS: [{"tag": "bs-vless"}]},
+        inbounds_by_tag={"bs-vless": {"tag": "bs-vless"}},
+    )
+    monkeypatch.setattr(xray, "config", config, raising=False)
+    return user
+
+
+def test_enabling_bs_inbound_starts_individual_period(db, monkeypatch):
+    from app.db import crud
+    from app.models.proxy import ProxyTypes
+    from app.models.user import UserModify
+
+    user = _bs_user_with_inbound(db, monkeypatch)
+    old_anchor = datetime(2020, 1, 1)
+    user.bs_last_reset_at = old_anchor
+    user.bs_extra = 7 * GB
+    db.add(NodeUserBsUsage(user_id=USER_ID, node_id=NODE_ID, monthly_used=123, monthly_period="old"))
+    db.commit()
+
+    modify = UserModify(
+        proxies={ProxyTypes.VLESS: {}},
+        inbounds={ProxyTypes.VLESS: ["bs-vless"]},
+    )
+    updated = crud.update_user(db, user, modify)
+
+    assert updated.bs_last_reset_at > old_anchor
+    assert updated.bs_extra == 0
+    assert db.query(NodeUserBsUsage).filter(NodeUserBsUsage.user_id == USER_ID).count() == 0
+    first_anchor = updated.bs_last_reset_at
+
+    # Повторное сохранение уже включённого БС не начинает новый период.
+    crud.update_user(db, updated, modify)
+    assert updated.bs_last_reset_at == first_anchor
+
+
+def test_non_bs_inbound_and_unrelated_update_do_not_restart_period(db, monkeypatch):
+    from app.db import crud
+    from app.models.user import UserModify
+
+    user = _bs_user_with_inbound(db, monkeypatch)
+    old_anchor = datetime(2020, 1, 1)
+    user.bs_last_reset_at = old_anchor
+    db.commit()
+
+    crud.update_user(db, user, UserModify(proxies={}, note="no access change"))
+    assert user.bs_last_reset_at == old_anchor
+
+
+def test_global_extra_expires_on_individual_rolling_reset(db, monkeypatch):
+    from contextlib import nullcontext
+    from datetime import timedelta
+
+    from app.jobs import reset_user_bs_data_usage as bs_reset_job
+
+    user = _bot_with_limit(db, 3 * GB)
+    user.bs_last_reset_at = datetime.utcnow() - timedelta(days=30)
+    user.bs_extra = 10 * GB
+    user.bs_extra_period = "2000-01"
+    db.add(NodeUserBsUsage(user_id=USER_ID, node_id=NODE_ID, monthly_used=8 * GB, monthly_period="old"))
+    db.commit()
+    monkeypatch.setattr(bs_reset_job, "GetDB", lambda: nullcontext(db))
+
+    bs_reset_job.reset_user_bs_data_usage()
+    db.expire_all()
+
+    user = db.query(User).filter(User.id == USER_ID).one()
+    assert user.bs_extra == 0
+    assert user.bs_monthly_limit_total == 3 * GB
+    assert db.query(NodeUserBsUsage).filter(NodeUserBsUsage.user_id == USER_ID).count() == 0

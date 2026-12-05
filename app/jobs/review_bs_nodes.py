@@ -19,7 +19,6 @@ from app.services.panel_settings import get_bs_monthly_limit
 from app.xray.bs_limit import (
     aggregate_bs_usage_by_period,
     bs_usage_period,
-    carry_over_pool,
     diff_blocks,
     over_limit_monthly_pool,
     period_keys,
@@ -33,22 +32,10 @@ def _stale_used_since(rows, since):
 
 
 def _effective_pool(bs_extra, extra_period, yyyymm, stale_rows, monthly_limit, personal_limit=None):
-    """Купленный пул, приведённый к текущему месяцу, — батчевый аналог нормализации.
-
-    Не через crud.normalize_bs_extra_period: тут разом проверяются все пользователи с
-    БС-расходом, а канонический путь — запрос (и запись) на каждого за тик. Расчёт тем
-    не менее эквивалентен: та же carry_over_pool и та же нижняя граница по периоду пула
-    (extra_period), только батчем и read-only — единственный писатель пула остаётся
-    джоба учёта.
-    """
-    # Сравнение то же, что в crud.normalize_bs_extra_period: период «из будущего» — тоже
-    # no-op, иначе строка счётчика с этим периодом пройдёт фильтр stale_rows и срежет
-    # потолок, а сводка API и бар подписки в тот же момент покажут юзеру остаток.
-    if not extra_period or extra_period >= yyyymm:
-        return bs_extra
-    if personal_limit is not None:
+    """Глобальный пул живёт до rolling reset; персональный — до конца календарного месяца."""
+    if personal_limit is not None and extra_period and extra_period < yyyymm:
         return 0
-    return carry_over_pool(bs_extra, _stale_used_since(stale_rows, extra_period), monthly_limit)
+    return bs_extra
 
 
 def review_bs_nodes():

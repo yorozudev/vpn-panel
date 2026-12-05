@@ -224,6 +224,8 @@ def record_bs_user_stats(params: list, node_id: int, consumption_factor: int = 1
             db.query(User.id)
             .filter(
                 User.id.in_(uids),
+                # Глобальный bs_extra истекает только на rolling reset, а не 1-го числа.
+                User.bs_monthly_limit.is_not(None),
                 User.bs_extra_period.is_not(None),
                 User.bs_extra_period < yyyymm,
             )
@@ -234,8 +236,7 @@ def record_bs_user_stats(params: list, node_id: int, consumption_factor: int = 1
             from app.services.panel_settings import get_bs_monthly_limit
 
             monthly_limit = get_bs_monthly_limit(db)
-            # Перенос пула на новый месяц — до апдейта счётчиков, пока строки прошлого
-            # периода ещё не перезаписаны.
+            # Только персональный календарный пул. Глобальная докупка не переносится.
             for (uid,) in stale_users:
                 crud.normalize_bs_extra_period(db, uid, monthly_limit, yyyymm, persist=True)
 

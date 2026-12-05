@@ -224,31 +224,16 @@ def test_stale_sum_for_review_respects_pool_period():
     assert _stale_used_since([], "2000-01") == 0
 
 
-def test_review_effective_pool_matches_carry_over_cases():
-    """Решение «блокировать или нет» считается батчем мимо канонического пути —
-    поэтому те же кейсы, что у carry_over_pool, проверяем и здесь."""
-    gb = 1024**3
-    _effective_pool = _import_review_bs_nodes()._effective_pool
-    now = "2000-03"
-    rows = [("2000-01", 99 * gb), ("2000-02", 8 * gb)]
+def test_review_effective_pool_expires_only_on_rolling_reset():
+    from datetime import datetime
 
-    # период пула = текущий месяц → пул как есть, несброшенные строки не вычитаем
-    assert _effective_pool(10 * gb, now, now, rows, 3 * gb) == 10 * gb
-    # период пула не заполнен (старые юзера до NPVPN-1768) → пул как есть
+    _effective_pool = _import_review_bs_nodes()._effective_pool
+    now = period_keys(datetime.utcnow())
+    gb = 1024**3
+    rows = [("2000-02", 8 * gb)]
+
+    # Календарная смена месяца и прошлый расход не уменьшают глобальный пул.
+    assert _effective_pool(10 * gb, "2000-02", now, rows, 3 * gb) == 10 * gb
     assert _effective_pool(10 * gb, None, now, rows, 3 * gb) == 10 * gb
-    # период отстал → вычитаем перерасход прошлого месяца сверх базы
-    assert _effective_pool(10 * gb, "2000-02", now, rows, 3 * gb) == 5 * gb
-    # строка старше периода пула уже учтена — второй раз не вычитается
-    assert _effective_pool(10 * gb, "2000-02", now, rows, 3 * gb) == carry_over_pool(10 * gb, 8 * gb, 3 * gb)
-    # расход не превысил базу → пул цел
-    assert _effective_pool(10 * gb, "2000-02", now, [("2000-02", 2 * gb)], 3 * gb) == 10 * gb
-    # потолок выбран полностью → пул обнуляется, но не уходит в минус
-    assert _effective_pool(10 * gb, "2000-02", now, [("2000-02", 100 * gb)], 3 * gb) == 0
-    # лимит бота не задан → пул не трогаем
-    assert _effective_pool(10 * gb, "2000-02", now, [("2000-02", 100 * gb)], 0) == 10 * gb
-    # период «из будущего» (гонка на границе суток UTC, скачок часов) — no-op, как в
-    # канонической нормализации: иначе джоба блокировок срежет потолок и заблокирует
-    # оплатившего, пока сводка API и бар подписки показывают ему остаток
-    assert _effective_pool(10 * gb, "2999-12", now, [("2999-12", 100 * gb)], 3 * gb) == 10 * gb
-    # Персональная докупка не переносится на следующий месяц.
+    # Персональный пул сохраняет прежнее календарное истечение.
     assert _effective_pool(10 * gb, "2000-02", now, rows, 3 * gb, 3 * gb) == 0

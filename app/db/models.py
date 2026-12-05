@@ -292,7 +292,7 @@ class User(Base):
         from sqlalchemy.orm import object_session
 
         from app.services.panel_settings import get_bs_monthly_limit
-        from app.xray.bs_limit import carry_over_pool, period_keys
+        from app.xray.bs_limit import period_keys
 
         db = object_session(self)
         personal_limit = self.bs_monthly_limit
@@ -309,18 +309,10 @@ class User(Base):
             return cached[1]
 
         pool = raw_pool
-        # Без сессии (detached-объект) агрегат не достать — отдаём заведомо
-        # ненормализованный пул: если период отстал, потолок будет завышен до
-        # ближайшего тика джобы учёта.
-        if period and period < yyyymm:
-            if personal_limit is not None:
-                # Докупка к персональному тарифу действует только в текущем месяце.
-                pool = 0
-            elif db is not None:
-                from app.db.crud import get_bs_usage_totals_stale
-
-                stale_used = get_bs_usage_totals_stale(db, cast(int, self.id), yyyymm, period)
-                pool = carry_over_pool(pool, stale_used, monthly_limit)
+        if personal_limit is not None and period and period < yyyymm:
+            pool = 0
+        # Глобальная докупка живёт до ближайшего rolling reset. Календарный
+        # bs_extra_period больше не переносит её остаток и не списывает перерасход.
         state = (monthly_limit, pool)
         self.__dict__["_bs_pool_state_cache"] = (cache_key, state)
         return state
@@ -415,6 +407,19 @@ class User(Base):
             bot_settings=resolve_bot_settings(self),
         )
 
+
+
+class PanelDeliveryReceipt(Base):
+    """Подтверждает единственное применение неидемпотентного panel-delivery шага."""
+
+    __tablename__ = "panel_delivery_receipts"
+
+    operation_id = Column(String(36), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    delta_bytes = Column(BigInteger, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    user = relationship("User", passive_deletes=True)
 
 class UserDevice(Base):
     __tablename__ = "user_devices"
