@@ -1,7 +1,7 @@
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from operator import attrgetter
-from typing import Any
+from typing import Any, cast
 
 from pymysql.err import OperationalError
 from sqlalchemy import and_, bindparam, insert, select, text, update
@@ -60,7 +60,7 @@ def safe_execute(db: Session, stmt, params=None):
         db.commit()
 
 
-def record_user_stats(params: list, node_id: int | None, consumption_factor: int = 1):
+def record_user_stats(params: list, node_id: int | None, consumption_factor: float = 1):
     if not params:
         return
 
@@ -166,7 +166,7 @@ def record_bot_bs_daily(db, node_id: int, deltas: dict[int, int], day: date, bil
     db.execute(stmt)
 
 
-def record_bs_user_stats(params: list, node_id: int, consumption_factor: int = 1, billable: bool = True):
+def record_bs_user_stats(params: list, node_id: int, consumption_factor: float = 1, billable: bool = True):
     """Инкремент node_user_bs_usage для одной БС-ноды (ленивый сброс месяца).
 
     Купленный пул (User.bs_extra) в течение месяца не трогается — переносится на
@@ -392,27 +392,29 @@ def notify_first_user_connections(
         logger.warning("[user_connected] failed to load first-connected users: %s: %s", type(exc).__name__, exc)
 
 
-def record_user_usages():
-    api_instances = {None: xray.api}
-    usage_coefficient = {None: 1}  # default usage coefficient for the main api instance
+def record_user_usages() -> None:
+    api_instances: dict[int | None, Any] = {None: xray.api}
+    usage_coefficient: dict[int | None, float] = {None: 1}  # default usage coefficient for the main api instance
 
-    for node_id, node in list(xray.nodes.items()):
+    for remote_node_id, raw_node in list(xray.nodes.items()):
+        node = cast(Any, raw_node)
         if node.connected and node.started:
-            api_instances[node_id] = node.api
-            usage_coefficient[node_id] = node.usage_coefficient  # fetch the usage coefficient
+            api_instances[remote_node_id] = node.api
+            usage_coefficient[remote_node_id] = node.usage_coefficient  # fetch the usage coefficient
 
     executor = get_xray_executor()
     futures = {node_id: executor.submit(get_users_stats, api) for node_id, api in api_instances.items()}
     # Сбой одной ноды не должен ронять весь джоб и терять статистику остальных.
-    api_params = {}
-    failed_nodes = set()
+    api_params: dict[int | None, list[dict[str, Any]]] = {}
+    failed_nodes: set[int] = set()
     for node_id, future in futures.items():
         try:
             api_params[node_id] = future.result()
         except Exception as e:
             logger.warning(f"[record_user_usages] failed to collect stats for node {node_id}: {type(e).__name__}: {e}")
             api_params[node_id] = []
-            failed_nodes.add(node_id)
+            if node_id is not None:
+                failed_nodes.add(node_id)
 
     record_legacy_activity(api_params)
 
@@ -431,16 +433,16 @@ def record_user_usages():
         observations.update(get_route_observations(entry_id, identities))
     set_nodes_online(build_routed_online(node_params, failed_nodes, entry_routes, observations))
 
-    users_usage = defaultdict(int)
+    users_usage_totals: defaultdict[Any, int] = defaultdict(int)
     for node_id, params in api_params.items():
         coefficient = usage_coefficient.get(node_id, 1)  # get the usage coefficient for the node
         for param in params:
-            users_usage[param["uid"]] += int(param["value"] * coefficient)  # apply the usage coefficient
-    users_usage = list({"uid": uid, "value": value} for uid, value in users_usage.items())
+            users_usage_totals[param["uid"]] += int(param["value"] * coefficient)  # apply the usage coefficient
+    users_usage = list({"uid": uid, "value": value} for uid, value in users_usage_totals.items())
     if not users_usage:
         return
 
-    admin_usage = defaultdict(int)
+    admin_usage: defaultdict[int, int] = defaultdict(int)
     never_connected_users: set[int] = set()
     connection_tracking_ready = False
     activity_at = datetime.utcnow()
@@ -518,7 +520,7 @@ def record_user_usages():
         if node_id in bs_node_ids:
             try:
                 billable = bs_node_owners.get(node_id) is None
-                record_bs_user_stats(params, node_id, usage_coefficient[node_id], billable)
+                record_bs_user_stats(params, cast(int, node_id), usage_coefficient[node_id], billable)
             except Exception as e:
                 logger.warning(
                     f"[record_user_usages] failed to record node_user_bs_usage for "
