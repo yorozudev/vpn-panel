@@ -13,6 +13,7 @@ from sqlalchemy.sql.dml import Insert
 from app import logger, scheduler, xray
 from app.db import GetDB, crud
 from app.db.models import Admin, BotBsDaily, Node, NodeUsage, NodeUserBsUsage, NodeUserUsage, System, User
+from app.models.user import UserResponse
 from app.services.entry_routes import collect_entry_routes
 from app.services.node_realtime import get_route_observations, set_nodes_online
 from app.utils.concurrency import get_xray_executor
@@ -27,6 +28,7 @@ from config import (
     JOB_RECORD_USER_USAGES_INTERVAL,
     NODE_USER_USAGE_CLEANUP_BATCH_SIZE,
     NODE_USER_USAGE_RETENTION_DAYS,
+    NOTIFY_USER_CONNECTED,
 )
 from xray_api import XRay as XRayAPI
 from xray_api import exc as xray_exc
@@ -349,6 +351,47 @@ def get_outbounds_stats(api: XRayAPI):
         return []
 
 
+def has_connection_history(user: Any) -> bool:
+    """История сохраняется даже после обычного периодического сброса used_traffic."""
+    return user.online_at is not None or int(user.used_traffic or 0) > 0 or int(user.reseted_usage or 0) > 0
+
+
+def notify_first_user_connections(
+    api_params: dict[int | None, list],
+    never_connected_users: set[int],
+) -> None:
+    """Поставить однократный user_connected после первого успешно записанного трафика."""
+    if not NOTIFY_USER_CONNECTED or not never_connected_users:
+        return
+
+    from app.utils import report
+
+    first_connected_ids = {
+        int(param["uid"])
+        for params in api_params.values()
+        for param in params
+        if int(param.get("value", 0)) > 0 and int(param["uid"]) in never_connected_users
+    }
+    if not first_connected_ids:
+        return
+
+    try:
+        with GetDB() as db:
+            users = db.query(User).filter(User.id.in_(first_connected_ids)).all()
+            for dbuser in users:
+                try:
+                    report.user_connected(UserResponse.model_validate(dbuser))
+                except Exception as exc:
+                    logger.warning(
+                        "[user_connected] failed to queue first connection for user_id=%s: %s: %s",
+                        dbuser.id,
+                        type(exc).__name__,
+                        exc,
+                    )
+    except Exception as exc:
+        logger.warning("[user_connected] failed to load first-connected users: %s: %s", type(exc).__name__, exc)
+
+
 def record_user_usages():
     api_instances = {None: xray.api}
     usage_coefficient = {None: 1}  # default usage coefficient for the main api instance
@@ -398,10 +441,20 @@ def record_user_usages():
         return
 
     admin_usage = defaultdict(int)
+    never_connected_users: set[int] = set()
+    connection_tracking_ready = False
+    activity_at = datetime.utcnow()
+    user_ids = [int(u["uid"]) for u in users_usage]
     try:
         with GetDB() as db:
-            user_ids = [int(u["uid"]) for u in users_usage]
-            user_admin_map = dict(db.query(User.id, User.admin_id).filter(User.id.in_(user_ids)).all())
+            user_rows = (
+                db.query(User.id, User.admin_id, User.online_at, User.used_traffic, User.reseted_usage)
+                .filter(User.id.in_(user_ids))
+                .all()
+            )
+            user_admin_map = {int(row.id): row.admin_id for row in user_rows}
+            never_connected_users = {int(row.id) for row in user_rows if not has_connection_history(row)}
+            connection_tracking_ready = True
         for user_usage in users_usage:
             admin_id = user_admin_map.get(int(user_usage["uid"]))
             if admin_id:
@@ -418,7 +471,7 @@ def record_user_usages():
             stmt = (
                 update(User)
                 .where(User.id == bindparam("uid"))
-                .values(used_traffic=User.used_traffic + bindparam("value"), online_at=datetime.utcnow())
+                .values(used_traffic=User.used_traffic + bindparam("value"), online_at=activity_at)
             )
 
             safe_execute(db, stmt, users_usage)
@@ -435,6 +488,9 @@ def record_user_usages():
         # Счётчики xray уже сброшены (reset=True), трафик этого тика потерян
         # безвозвратно — но джоб не должен умирать и пропускать следующие тики.
         logger.error(f"[record_user_usages] failed to write user/admin usage: {type(e).__name__}: {e}")
+    else:
+        if connection_tracking_ready:
+            notify_first_user_connections(api_params, never_connected_users)
 
     if DISABLE_RECORDING_NODE_USER_USAGE:
         return

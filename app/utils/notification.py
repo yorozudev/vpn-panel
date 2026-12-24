@@ -23,6 +23,7 @@ class Notification(BaseModel):
         data_usage_reset = "data_usage_reset"
         data_reset_by_next = "data_reset_by_next"
         subscription_revoked = "subscription_revoked"
+        user_connected = "user_connected"
 
         reached_usage_percent = "reached_usage_percent"
         reached_days_left = "reached_days_left"
@@ -105,6 +106,11 @@ class UserSubscriptionRevoked(UserNotification):
     user: UserResponse
 
 
-def notify(message: type[Notification]) -> None:
+class UserConnected(UserNotification):
+    action: Notification.Type = Notification.Type.user_connected
+    user: UserResponse
+
+
+def notify(message: Notification) -> None:
     if WEBHOOK_ADDRESS:
         queue.append(message)

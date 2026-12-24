@@ -9,6 +9,7 @@ from app.utils.notification import (
     Notification,
     ReachedDaysLeft,
     ReachedUsagePercent,
+    UserConnected,
     UserCreated,
     UserDataResetByNext,
     UserDataUsageReset,
@@ -26,6 +27,7 @@ from config import (
     NOTIFY_IF_DAYS_LEFT_REACHED,
     NOTIFY_LOGIN,
     NOTIFY_STATUS_CHANGE,
+    NOTIFY_USER_CONNECTED,
     NOTIFY_USER_CREATED,
     NOTIFY_USER_DATA_USED_RESET,
     NOTIFY_USER_DELETED,
@@ -173,6 +175,17 @@ def user_subscription_revoked(user: UserResponse, by: Admin, user_admin: Admin =
             discord.report_user_subscription_revoked(username=user.username, by=by.username, admin=user_admin)
         except Exception:
             pass
+
+
+def user_connected(user: UserResponse) -> None:
+    """Однократный webhook первого VPN-подключения новой подписки."""
+    if NOTIFY_USER_CONNECTED:
+        notify(
+            UserConnected(
+                username=user.username,
+                user=user,
+            )
+        )
 
 
 def data_usage_percent_reached(
