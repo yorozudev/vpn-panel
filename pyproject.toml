@@ -103,6 +103,11 @@ module = [
 ]
 ignore_missing_imports = true
 
+[tool.mypy-baseline]
+# Длинные note с сигнатурами Pydantic нестабильны между mypy-запусками;
+# baseline отслеживает только ошибки, а не вспомогательные подсказки.
+ignore_categories = ["note"]
+
 [tool.ruff]
 target-version = "py312"
 line-length = 120
