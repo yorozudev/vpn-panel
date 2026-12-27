@@ -175,6 +175,12 @@ def resolve_subscription_plan_by_user_agent(
             return SubscriptionRenderPlan("v2ray-json", False, False, "application/json")
         return SubscriptionRenderPlan("v2ray", True, False, "text/plain")
 
+    # DoDo на iOS/Windows использует Happ/DoDoApp-compat, на Android — DoDoApp/...
+    # У него нет числовой версии Happ, поэтому общая проверка Happ ниже не подходит.
+    dodo_match = re.search(r"(?:Happ/DoDoApp-compat|(?:^|[;\s])DoDoApp/)", user_agent, re.IGNORECASE)
+    if (use_custom_json_default or use_custom_json_for_happ) and dodo_match:
+        return SubscriptionRenderPlan("v2ray-json", False, False, "application/json")
+
     happ_match = re.search(r"(?:^|[;\s])Happ/(\d+\.\d+\.\d+)", user_agent)
     if (use_custom_json_default or use_custom_json_for_happ) and happ_match:
         version_str = happ_match.group(1)

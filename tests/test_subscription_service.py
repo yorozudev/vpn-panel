@@ -90,6 +90,23 @@ import pytest
             False,
         ),
         (
+            "Happ/DoDoApp-compat",
+            {"use_custom_json_for_happ": True},
+            "v2ray-json",
+            "application/json",
+            False,
+            False,
+        ),
+        (
+            "DoDoApp/1.0.0",
+            {"use_custom_json_default": True},
+            "v2ray-json",
+            "application/json",
+            False,
+            False,
+        ),
+        ("Happ/DoDoApp-compat", {}, "v2ray", "text/plain", True, False),
+        (
             "INCY/3.3.0",
             {"use_custom_json_default": True},
             "incy",
