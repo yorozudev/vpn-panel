@@ -23,6 +23,7 @@ _INCY_APPSTORE_GLOBAL = "https://apps.apple.com/us/app/incy/id6756943388"
 
 SEED_CLIENT_APPS = {
     "show_app_store_notice": True,
+    "enabled_platforms": ["ios", "macos", "android", "androidtv", "windows", "linux"],
     "apps": [
         {
             "id": "happ",

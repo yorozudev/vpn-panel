@@ -112,6 +112,7 @@ _INCY_APPSTORE_GLOBAL = "https://apps.apple.com/us/app/incy/id6756943388"
 # У Happ пустая ru-ссылка: приложения в российском App Store нет.
 DEFAULT_CLIENT_APPS: dict[str, Any] = {
     "show_app_store_notice": True,
+    "enabled_platforms": list(PLATFORMS),
     "apps": [
         {
             "id": "happ",
@@ -209,6 +210,17 @@ class ClientAppsPayload(BaseModel):
     apps: list[ClientApp] = Field(default_factory=list)
     primary_by_platform: dict[str, str] = Field(default_factory=dict)
     show_app_store_notice: bool = True
+    enabled_platforms: list[str] = Field(default_factory=lambda: list(PLATFORMS))
+
+    @field_validator("enabled_platforms")
+    @classmethod
+    def validate_enabled_platforms(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("enabled platform ids must be unique")
+        unknown = set(value) - set(PLATFORMS)
+        if unknown:
+            raise ValueError(f"unknown enabled platforms: {sorted(unknown)}")
+        return [platform for platform in PLATFORMS if platform in value]
 
     @model_validator(mode="after")
     def validate_consistency(self) -> ClientAppsPayload:

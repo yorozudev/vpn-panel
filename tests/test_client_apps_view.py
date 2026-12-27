@@ -67,6 +67,17 @@ def test_app_store_notice_is_enabled_by_default_and_can_be_disabled():
     assert build_client_apps_view(raw)["show_app_store_notice"] is False
 
 
+def test_disabled_platform_is_omitted_from_view():
+    raw = copy.deepcopy(DEFAULT_CLIENT_APPS)
+    raw["enabled_platforms"] = [platform for platform in raw["enabled_platforms"] if platform != "linux"]
+
+    view = build_client_apps_view(raw)
+
+    assert "linux" not in view["platforms"]
+    assert "linux" not in view["enabled_platforms"]
+    assert "ios" in view["platforms"]
+
+
 def test_primary_without_links_is_replaced_by_first_alternative():
     raw = copy.deepcopy(DEFAULT_CLIENT_APPS)
     for app in raw["apps"]:

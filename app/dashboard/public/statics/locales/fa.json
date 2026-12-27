@@ -331,6 +331,8 @@
   "appSettings.primaryByPlatform": "Primary app by platform",
   "appSettings.showAppStoreNotice": "App Store notice",
   "appSettings.showAppStoreNoticeHint": "Show Apple ID region change guidance on iOS and macOS.",
+  "appSettings.enabledPlatforms": "Platforms on the subscription page",
+  "appSettings.enabledPlatformsHint": "Disabled platforms and their apps are hidden. The QR code is always available.",
   "appSettings.resetDefaults": "Reset to factory",
   "appSettings.saved": "App settings saved",
   "appSettings.saveFailed": "Failed to save settings",

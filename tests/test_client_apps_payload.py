@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from app.models.settings import DEFAULT_CLIENT_APPS, ClientAppsPayload, merge_client_apps_defaults
+from app.models.settings import DEFAULT_CLIENT_APPS, PLATFORMS, ClientAppsPayload, merge_client_apps_defaults
 
 
 def _payload(**overrides) -> dict:
@@ -114,6 +114,27 @@ def test_app_store_notice_can_be_disabled():
 
     assert payload.show_app_store_notice is False
     assert merge_client_apps_defaults(_payload(show_app_store_notice=False))["show_app_store_notice"] is False
+
+
+def test_enabled_platforms_default_to_all_for_existing_settings():
+    payload = ClientAppsPayload.model_validate(_payload())
+
+    assert payload.enabled_platforms == list(PLATFORMS)
+    assert merge_client_apps_defaults(_payload())["enabled_platforms"] == list(PLATFORMS)
+
+
+def test_enabled_platforms_can_hide_linux_and_normalize_order():
+    payload = ClientAppsPayload.model_validate(_payload(enabled_platforms=["windows", "ios", "android"]))
+
+    assert payload.enabled_platforms == ["ios", "android", "windows"]
+    assert "linux" not in payload.enabled_platforms
+
+
+def test_unknown_or_duplicate_enabled_platform_is_rejected():
+    with pytest.raises(ValidationError):
+        ClientAppsPayload.model_validate(_payload(enabled_platforms=["ios", "ios"]))
+    with pytest.raises(ValidationError):
+        ClientAppsPayload.model_validate(_payload(enabled_platforms=["unknown"]))
 
 
 def test_defaults_are_valid():

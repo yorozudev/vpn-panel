@@ -48,6 +48,7 @@ export type ClientAppsSettings = {
   apps: ClientApp[];
   primary_by_platform: Partial<Record<PlatformKey, string>>;
   show_app_store_notice: boolean;
+  enabled_platforms: PlatformKey[];
 };
 
 export type ManagedState = {

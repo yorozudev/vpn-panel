@@ -48,6 +48,7 @@ type ClientAppsSettingsWithKeys = {
   apps: ClientAppWithKey[];
   primary_by_platform: ClientAppsSettings["primary_by_platform"];
   show_app_store_notice: boolean;
+  enabled_platforms: PlatformKey[];
 };
 
 const emptyLinks = () =>
@@ -60,6 +61,7 @@ const emptySettings: ClientAppsSettingsWithKeys = {
   apps: [],
   primary_by_platform: {},
   show_app_store_notice: true,
+  enabled_platforms: [...PLATFORM_KEYS],
 };
 
 const newApp = (index: number): ClientApp => ({
@@ -318,6 +320,37 @@ export const AppSettingsDialog: FC = () => {
               <Text fontSize="sm" color="gray.500">
                 {t("appSettings.showAppStoreNoticeHint")}
               </Text>
+            </VStack>
+
+            <VStack align="stretch" spacing={3}>
+              <Box>
+                <Text fontWeight="semibold">
+                  {t("appSettings.enabledPlatforms")}
+                </Text>
+                <Text fontSize="sm" color="gray.500">
+                  {t("appSettings.enabledPlatformsHint")}
+                </Text>
+              </Box>
+              <SimpleGrid columns={{ base: 2, sm: 3 }} spacing={3}>
+                {PLATFORM_KEYS.map((platform) => (
+                  <Checkbox
+                    key={platform}
+                    isChecked={settings.enabled_platforms.includes(platform)}
+                    onChange={(e) =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        enabled_platforms: e.target.checked
+                          ? [...prev.enabled_platforms, platform]
+                          : prev.enabled_platforms.filter(
+                              (item) => item !== platform
+                            ),
+                      }))
+                    }
+                  >
+                    {t(`appSettings.platform.${platform}`)}
+                  </Checkbox>
+                ))}
+              </SimpleGrid>
             </VStack>
 
             {/* Выбор приложений */}

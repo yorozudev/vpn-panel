@@ -42,9 +42,12 @@ def build_client_apps_view(raw: dict[str, Any] | None) -> dict[str, Any]:
     settings = merge_client_apps_defaults(raw)
     enabled_apps = [app for app in settings["apps"] if app.get("enabled")]
     primary_by_platform = settings.get("primary_by_platform") or {}
+    enabled_platforms = settings.get("enabled_platforms", list(PLATFORMS))
 
     platforms: dict[str, Any] = {}
     for platform in PLATFORMS:
+        if platform not in enabled_platforms:
+            continue
         primary_id = primary_by_platform.get(platform) or ""
 
         primary: dict[str, Any] | None = None
@@ -68,4 +71,5 @@ def build_client_apps_view(raw: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "platforms": platforms,
         "show_app_store_notice": settings.get("show_app_store_notice", True),
+        "enabled_platforms": enabled_platforms,
     }

@@ -374,6 +374,8 @@
   "appSettings.primaryByPlatform": "Главное приложение по платформам",
   "appSettings.showAppStoreNotice": "Предупреждение App Store",
   "appSettings.showAppStoreNoticeHint": "Показывать на iOS и macOS совет по смене региона Apple ID.",
+  "appSettings.enabledPlatforms": "Платформы на странице подписки",
+  "appSettings.enabledPlatformsHint": "Отключённые платформы скрываются вместе со своими приложениями. QR-код доступен всегда.",
   "appSettings.resetDefaults": "Сбросить к заводским",
   "appSettings.saved": "Настройки приложений сохранены",
   "appSettings.saveFailed": "Не удалось сохранить настройки",
