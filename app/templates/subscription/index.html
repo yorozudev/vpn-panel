@@ -154,6 +154,7 @@
 
           formatUserAgent(userAgent) {
             if (!userAgent) return 'Неизвестно';
+            if (userAgent.toLowerCase().includes('dodoapp')) return 'DoDoApp';
 
             const parts = userAgent.split('/');
             if (parts.length >= 3) {
