@@ -372,6 +372,8 @@
   "appSettings.enabled": "Показывать",
   "appSettings.addApp": "Добавить приложение",
   "appSettings.primaryByPlatform": "Главное приложение по платформам",
+  "appSettings.showAppStoreNotice": "Предупреждение App Store",
+  "appSettings.showAppStoreNoticeHint": "Показывать на iOS и macOS совет по смене региона Apple ID.",
   "appSettings.resetDefaults": "Сбросить к заводским",
   "appSettings.saved": "Настройки приложений сохранены",
   "appSettings.saveFailed": "Не удалось сохранить настройки",

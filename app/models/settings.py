@@ -111,6 +111,7 @@ _INCY_APPSTORE_GLOBAL = "https://apps.apple.com/us/app/incy/id6756943388"
 
 # У Happ пустая ru-ссылка: приложения в российском App Store нет.
 DEFAULT_CLIENT_APPS: dict[str, Any] = {
+    "show_app_store_notice": True,
     "apps": [
         {
             "id": "happ",
@@ -207,6 +208,7 @@ class ClientApp(BaseModel):
 class ClientAppsPayload(BaseModel):
     apps: list[ClientApp] = Field(default_factory=list)
     primary_by_platform: dict[str, str] = Field(default_factory=dict)
+    show_app_store_notice: bool = True
 
     @model_validator(mode="after")
     def validate_consistency(self) -> ClientAppsPayload:

@@ -47,6 +47,7 @@ type ClientAppWithKey = ClientApp & { _key: number };
 type ClientAppsSettingsWithKeys = {
   apps: ClientAppWithKey[];
   primary_by_platform: ClientAppsSettings["primary_by_platform"];
+  show_app_store_notice: boolean;
 };
 
 const emptyLinks = () =>
@@ -58,6 +59,7 @@ const emptyLinks = () =>
 const emptySettings: ClientAppsSettingsWithKeys = {
   apps: [],
   primary_by_platform: {},
+  show_app_store_notice: true,
 };
 
 const newApp = (index: number): ClientApp => ({
@@ -190,7 +192,7 @@ export const AppSettingsDialog: FC = () => {
         PLATFORM_KEYS.forEach((platform) => {
           if (primary[platform] === oldId) primary[platform] = newId;
         });
-        return { apps, primary_by_platform: primary };
+        return { ...prev, apps, primary_by_platform: primary };
       }
       return { ...prev, apps };
     });
@@ -231,6 +233,7 @@ export const AppSettingsDialog: FC = () => {
         if (primary[platform] === removed.id) delete primary[platform];
       });
       return {
+        ...prev,
         apps: prev.apps.filter((_, i) => i !== index),
         primary_by_platform: primary,
       };
@@ -300,6 +303,23 @@ export const AppSettingsDialog: FC = () => {
         <ModalCloseButton />
         <ModalBody sx={thinScrollbarSx}>
           <VStack align="stretch" spacing={6}>
+            <VStack align="stretch" spacing={1}>
+              <Checkbox
+                isChecked={settings.show_app_store_notice}
+                onChange={(e) =>
+                  setSettings((prev) => ({
+                    ...prev,
+                    show_app_store_notice: e.target.checked,
+                  }))
+                }
+              >
+                {t("appSettings.showAppStoreNotice")}
+              </Checkbox>
+              <Text fontSize="sm" color="gray.500">
+                {t("appSettings.showAppStoreNoticeHint")}
+              </Text>
+            </VStack>
+
             {/* Выбор приложений */}
             <VStack align="stretch" spacing={3}>
               <Text fontWeight="semibold">

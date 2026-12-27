@@ -5,9 +5,8 @@ Revises: e976cad65b63
 Create Date: 2026-07-13 14:46:18.756141
 
 """
-from alembic import op
 import sqlalchemy as sa
-
+from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = 'af83ddaadbe7'
@@ -23,6 +22,7 @@ _INCY_APPSTORE_RU = "https://apps.apple.com/ru/app/incy/id6756943388"
 _INCY_APPSTORE_GLOBAL = "https://apps.apple.com/us/app/incy/id6756943388"
 
 SEED_CLIENT_APPS = {
+    "show_app_store_notice": True,
     "apps": [
         {
             "id": "happ",

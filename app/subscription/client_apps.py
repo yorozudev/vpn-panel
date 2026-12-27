@@ -65,4 +65,7 @@ def build_client_apps_view(raw: dict[str, Any] | None) -> dict[str, Any]:
 
         platforms[platform] = {"primary": primary, "alternatives": alternatives}
 
-    return {"platforms": platforms}
+    return {
+        "platforms": platforms,
+        "show_app_store_notice": settings.get("show_app_store_notice", True),
+    }

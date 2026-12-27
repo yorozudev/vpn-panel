@@ -325,6 +325,8 @@
   "appSettings.enabled": "Show",
   "appSettings.addApp": "Add app",
   "appSettings.primaryByPlatform": "Primary app by platform",
+  "appSettings.showAppStoreNotice": "App Store notice",
+  "appSettings.showAppStoreNoticeHint": "Show Apple ID region change guidance on iOS and macOS.",
   "appSettings.resetDefaults": "Reset to factory",
   "appSettings.saved": "App settings saved",
   "appSettings.saveFailed": "Failed to save settings",

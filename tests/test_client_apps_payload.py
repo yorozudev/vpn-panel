@@ -102,5 +102,19 @@ def test_merge_falls_back_to_defaults_on_broken_data():
     assert merge_client_apps_defaults({"apps": "garbage"}) == DEFAULT_CLIENT_APPS
 
 
+def test_app_store_notice_defaults_to_enabled_for_existing_settings():
+    payload = ClientAppsPayload.model_validate(_payload())
+
+    assert payload.show_app_store_notice is True
+    assert merge_client_apps_defaults(_payload())["show_app_store_notice"] is True
+
+
+def test_app_store_notice_can_be_disabled():
+    payload = ClientAppsPayload.model_validate(_payload(show_app_store_notice=False))
+
+    assert payload.show_app_store_notice is False
+    assert merge_client_apps_defaults(_payload(show_app_store_notice=False))["show_app_store_notice"] is False
+
+
 def test_defaults_are_valid():
     ClientAppsPayload.model_validate(DEFAULT_CLIENT_APPS)

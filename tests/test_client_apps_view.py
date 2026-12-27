@@ -58,6 +58,15 @@ def test_empty_link_hides_button():
     assert [item["region"] for item in view["ios"]["primary"]["install"]] == ["global"]
 
 
+def test_app_store_notice_is_enabled_by_default_and_can_be_disabled():
+    assert build_client_apps_view(None)["show_app_store_notice"] is True
+
+    raw = copy.deepcopy(DEFAULT_CLIENT_APPS)
+    raw["show_app_store_notice"] = False
+
+    assert build_client_apps_view(raw)["show_app_store_notice"] is False
+
+
 def test_primary_without_links_is_replaced_by_first_alternative():
     raw = copy.deepcopy(DEFAULT_CLIENT_APPS)
     for app in raw["apps"]:
