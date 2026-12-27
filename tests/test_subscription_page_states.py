@@ -105,7 +105,9 @@ def test_apple_region_notice_only_on_apple_tabs():
     html = _render("index.html")
     notice = re.search(r'<template x-if="([^"]*)">\s*<div class="setup-notice">(.*?)</template>', html, re.S)
     assert notice, "нет подсказки о смене региона"
-    assert notice.group(1) == "currentPlatform === 'ios' || currentPlatform === 'macos'"
+    assert notice.group(1) == (
+        "clientApps.show_app_store_notice !== false && (currentPlatform === 'ios' || currentPlatform === 'macos')"
+    )
     assert 'href="https://happ.info/ru/apple-region/"' in notice.group(2)
     assert html.index('class="setup-notice"') < html.index('class="app-chips"')
 
