@@ -20,6 +20,5 @@ def test_app_store_notice_respects_setting_and_supports_cached_legacy_payload():
     template = TEMPLATE.read_text(encoding="utf-8")
 
     assert (
-        "clientApps.show_app_store_notice !== false && "
-        "(currentPlatform === 'ios' || currentPlatform === 'macos')"
+        "clientApps.show_app_store_notice !== false && (currentPlatform === 'ios' || currentPlatform === 'macos')"
     ) in template
