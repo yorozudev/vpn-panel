@@ -229,7 +229,7 @@ def test_active_refresh_does_not_wait_for_busy_traffic_row(mysql_engine, hwid):
     with Session(mysql_engine) as traffic, Session(mysql_engine, autoflush=False) as refresh:
         traffic.execute(text("UPDATE users SET used_traffic = used_traffic + 1 WHERE id = 1"))
         owner = refresh.get(User, 1)
-        user = UserResponse.model_construct()
+        user = UserResponse.model_construct(proxies={})
         result = resolve_device_limit_subscription_state(
             user,
             refresh,

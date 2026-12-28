@@ -270,7 +270,7 @@ class User(Base):
         Enum(BsDataLimitResetStrategy),
         nullable=False,
         default=BsDataLimitResetStrategy.month,
-        server_default=text(BsDataLimitResetStrategy.month.value),
+        server_default=BsDataLimitResetStrategy.month.value,
     )
     # Начало текущего скользящего BS-периода. NULL только у объектов, созданных
     # напрямую старым кодом; для них helpers временно используют YYYY-MM.
