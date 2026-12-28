@@ -1,12 +1,31 @@
 from datetime import UTC, datetime, timedelta
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, WebSocket, WebSocketException
+from starlette.concurrency import run_in_threadpool
 
-from app.db import Session, crud, get_db
+from app.db import GetDB, Session, crud, get_db
+from app.db.request_admission import db_request_slot
 from app.models.admin import Admin, AdminInDB, AdminValidationResult
 from app.models.user import UserResponse, UserStatus
 from app.utils.jwt import get_subscription_payload
 from config import SUDOERS
+
+
+def _websocket_admin(token: str) -> Admin | None:
+    # One worker owns the entire DB lifetime; no ORM objects escape it.
+    with GetDB() as db:
+        return Admin.get_admin(token, db)
+
+
+async def get_websocket_admin(websocket: WebSocket) -> Admin | None:
+    token = websocket.query_params.get("token") or websocket.headers.get("Authorization", "").removeprefix("Bearer ")
+    try:
+        async with db_request_slot(connection=websocket):
+            return await run_in_threadpool(_websocket_admin, token)
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        raise WebSocketException(code=1013, reason="Database request capacity exhausted") from exc
 
 
 def validate_admin(db: Session, username: str, password: str) -> AdminValidationResult | None:
@@ -73,8 +92,13 @@ def get_validated_sub(token: str, db: Session = Depends(get_db)) -> UserResponse
     if not dbuser or dbuser.created_at > sub["created_at"]:
         raise HTTPException(status_code=404, detail="Not Found")
 
-    if dbuser.sub_revoked_at and dbuser.sub_revoked_at > sub["created_at"]:
-        raise HTTPException(status_code=404, detail="Not Found")
+    if dbuser.sub_revoked_at:
+        # Without an explicit revoke, a legacy signed URL remains usable even
+        # when ensure_subscription_token has backfilled a stored current one.
+        # After revocation, however, only its newly issued generation is valid:
+        # this closes the same-second gap timestamps alone cannot distinguish.
+        if dbuser.subscription_token != token or dbuser.sub_revoked_at > sub["created_at"]:
+            raise HTTPException(status_code=404, detail="Not Found")
 
     return dbuser
 

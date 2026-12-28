@@ -24,14 +24,16 @@ import {
   AccordionIcon,
   Divider,
   Link,
+  Switch,
+  FormControl,
+  FormLabel,
 } from "@chakra-ui/react";
 
 import { TrashIcon } from "@heroicons/react/24/outline";
 import dayjs from "dayjs";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { User, UserDevice } from "types/User";
-import { fetch } from "service/http";
+import { UserDevice } from "types/User";
 
 // NPVPN-2148: несколько гео-баз и провайдер на одной странице — по РФ базы часто расходятся.
 const checkIpUrl = (ip: string) =>
@@ -49,13 +51,10 @@ interface DeviceModalProps {
   devicesLoading: boolean;
   devices: UserDevice[];
   deletingDeviceId: number | null;
-  editingUser: User | null | undefined;
-  setDeletingDeviceId: (id: number | null) => void;
-  setDevicesError: (error: string | null) => void;
-  setDevices: (
-    devices: UserDevice[] | ((prev: UserDevice[]) => UserDevice[])
-  ) => void;
-  toast: any;
+  username: string;
+  showHistory: boolean;
+  setShowHistory: (value: boolean) => void;
+  deleteDevice: (id: number) => void;
 }
 
 export const DevicesModal = ({
@@ -63,11 +62,10 @@ export const DevicesModal = ({
   devicesLoading,
   devices,
   deletingDeviceId,
-  editingUser,
-  setDeletingDeviceId,
-  setDevicesError,
-  setDevices,
-  toast,
+  username,
+  showHistory,
+  setShowHistory,
+  deleteDevice,
 }: DeviceModalProps) => {
   const { t } = useTranslation();
   // NPVPN-2291: корзина удаляла устройство сразу, одним кликом — его легко было
@@ -80,40 +78,33 @@ export const DevicesModal = ({
     setDeviceToDelete(null);
   };
 
-  const deleteDevice = async (deviceId: number) => {
-    if (!editingUser) return;
-
-    setDeletingDeviceId(deviceId);
-    setDevicesError(null);
-    try {
-      await fetch(`/user/${editingUser.username}/devices/${deviceId}`, {
-        method: "DELETE",
-      });
-      setDevices((prev) => prev.filter((device) => device.id !== deviceId));
-      toast({
-        title: t("userDialog.deviceDeleted"),
-        status: "success",
-        isClosable: true,
-        position: "top",
-        duration: 3000,
-      });
-    } catch (err: any) {
-      setDevicesError(
-        err?.response?._data?.detail || t("userDialog.deviceDeleteError")
-      );
-    } finally {
-      setDeletingDeviceId(null);
-    }
-  };
+  const isLinked = (status: string) => status === "active" || status === "limited";
+  const visibleDevices = showHistory
+    ? devices
+    : devices.filter((device) => isLinked(device.status));
 
   const getStatusColor = (status?: string) => {
     if (!status || status.toLowerCase() === "active") return "green";
+    if (status.toLowerCase() === "limited") return "orange";
     if (status.toLowerCase() === "revoked") return "red";
     return "gray";
   };
 
   return (
-    <ModalBody overflow="auto" p={4}>
+    // Скроллится само тело (у окна scrollBehavior="inside"). contain: докрутив
+    // список до конца, колесо не прокручивает страницу под окном (лок прокрутки
+    // страницы на время этого окна снят, см. UserDialog).
+    <ModalBody overflow="auto" p={4} sx={{ overscrollBehavior: "contain" }}>
+      <FormControl display="flex" alignItems="center" mb={3}>
+        <FormLabel htmlFor="device-history" mb="0">
+          {t("userDialog.showDeviceHistory")}
+        </FormLabel>
+        <Switch
+          id="device-history"
+          isChecked={showHistory}
+          onChange={(event) => setShowHistory(event.target.checked)}
+        />
+      </FormControl>
       {devicesError && (
         <Alert status="error" mb={3}>
           <AlertIcon />
@@ -124,20 +115,31 @@ export const DevicesModal = ({
         <Flex justifyContent="center" py="6">
           <Spinner />
         </Flex>
-      ) : devices.length ? (
+      ) : visibleDevices.length ? (
         <Accordion allowToggle>
-          {devices.map((device) => (
+          {visibleDevices.map((device) => (
             <AccordionItem
               key={device.id}
               borderWidth="1px"
               borderRadius="lg"
               mb={2}
             >
-              <AccordionButton
+              {/* Удаление — рядом с AccordionButton, а не внутри: <button> в
+                  <button> — невалидная разметка (React предупреждал в консоли),
+                  и клик по корзине пришлось бы глушить stopPropagation. */}
+              <Flex
+                align="center"
+                borderRadius="lg"
                 _hover={{ bg: "gray.100", _dark: { bg: "gray.600" } }}
+                pr={2}
+              >
+              <AccordionButton
+                _hover={{}}
                 borderRadius="lg"
                 px={3}
                 py={2}
+                flex="1"
+                minW={0}
               >
                 <Flex flex="1" align="center" minW={0} gap={4}>
                   {/* HWID */}
@@ -218,30 +220,30 @@ export const DevicesModal = ({
                     colorScheme={getStatusColor(device.status)}
                     flexShrink={0}
                   >
-                    {device.status || "active"}
+                    {t(`userDialog.deviceStatus.${device.status}`)}
                   </Badge>
 
-                  <Tooltip label={t("delete")} placement="top">
+                  <AccordionIcon flexShrink={0} />
+                </Flex>
+              </AccordionButton>
+                {isLinked(device.status) && (
+                  <Tooltip label={t("userDialog.unlinkDevice")} placement="top">
                     <IconButton
-                      aria-label={t("delete")}
+                      aria-label={t("userDialog.unlinkDevice")}
                       size="xs"
                       variant="ghost"
                       colorScheme="red"
                       icon={<DeleteDeviceIcon />}
                       isLoading={deletingDeviceId === device.id}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setDeviceToDelete(device);
-                      }}
+                      isDisabled={deletingDeviceId !== null || devicesLoading}
+                      onClick={() => setDeviceToDelete(device)}
                       flexShrink={0}
                       minW="28px"
                       h="28px"
                     />
                   </Tooltip>
-
-                  <AccordionIcon flexShrink={0} />
-                </Flex>
-              </AccordionButton>
+                )}
+              </Flex>
 
               <AccordionPanel pb={4} pt={3}>
                 <VStack align="start" spacing={2.5} divider={<Divider />}>
@@ -448,7 +450,7 @@ export const DevicesModal = ({
                       {t("userDialog.status", "Status")}:
                     </Text>
                     <Badge colorScheme={getStatusColor(device.status)}>
-                      {device.status || "active"}
+                      {t(`userDialog.deviceStatus.${device.status}`)}
                     </Badge>
                   </Flex>
                 </VStack>
@@ -465,7 +467,10 @@ export const DevicesModal = ({
           px={6}
         >
           <Text color="gray.500" fontSize="md" textAlign="center">
-            {t("userDialog.devicesEmpty")}
+            {t(devices.length
+              ? "userDialog.noLinkedDevices"
+              : "userDialog.devicesEmpty"
+            )}
           </Text>
         </Flex>
       )}
@@ -486,7 +491,7 @@ export const DevicesModal = ({
                 {t("userDialog.deviceDeleteConfirm.prompt", {
                   device:
                     deviceToDelete?.device_model || deviceToDelete?.hwid || "",
-                  username: editingUser?.username ?? "",
+                  username,
                 })}
               </Text>
             </AlertDialogBody>
@@ -498,7 +503,7 @@ export const DevicesModal = ({
                 {t("cancel")}
               </Button>
               <Button colorScheme="red" ml={3} onClick={confirmDelete}>
-                {t("delete")}
+                {t("userDialog.unlinkDevice")}
               </Button>
             </AlertDialogFooter>
           </AlertDialogContent>

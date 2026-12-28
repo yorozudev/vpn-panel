@@ -1,4 +1,5 @@
 import time
+import uuid
 from base64 import b64decode, b64encode
 from datetime import datetime, timedelta
 from functools import cache
@@ -41,8 +42,8 @@ def create_admin_token(username: str, is_sudo=False) -> str:
 def get_admin_payload(token: str) -> dict | None:
     try:
         payload = jwt.decode(token, get_secret_key(), algorithms=["HS256"])
-        username: str = payload.get("sub")
-        access: str = payload.get("access")
+        username: str | None = payload.get("sub")
+        access: str | None = payload.get("access")
         if not username or access not in ("admin", "sudo"):
             return
         try:
@@ -56,7 +57,11 @@ def get_admin_payload(token: str) -> dict | None:
 
 
 def create_subscription_token(username: str) -> str:
-    data = username + "," + str(ceil(time.time()))
+    # The stored token is also the current subscription-link generation.
+    # Timestamp-only tokens collide on repeated revocations in one second.
+    # Keep the timestamp as the second field for backwards-compatible parsing
+    # and add an opaque per-issue nonce.
+    data = username + "," + str(ceil(time.time())) + "," + uuid.uuid4().hex
     data_b64_str = b64encode(data.encode("utf-8"), altchars=b"-_").decode("utf-8").rstrip("=")
     data_b64_sign = b64encode(
         sha256((data_b64_str + get_secret_key()).encode("utf-8")).digest(), altchars=b"-_"

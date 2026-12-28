@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+
 from app.db import Session, crud
 from app.models.settings import CLIENT_APPS_KEY
 from app.models.user import UserResponse
@@ -50,17 +53,36 @@ def user_has_bs_access(db: Session, dbuser) -> bool:
 def build_subscription_page_context(db: Session, dbuser, token: str, *, revoked: bool = False) -> dict:
     """Контекст jinja-шаблона страницы подписки (HTML-ветка)."""
     bot_settings = resolve_bot_settings(dbuser)
-    devices = crud.get_user_active_devices(db, dbuser)
     show_bs_traffic = user_has_bs_access(db, dbuser)
+    devices = crud.get_user_registered_devices(db, dbuser)
+    serialized_devices = devices_json(devices)
+    if revoked:
+        # Кастомные шаблоны тоже получают только поля для отображения.
+        page_user: SimpleNamespace | UserResponse = SimpleNamespace(
+            username=dbuser.username,
+            status=dbuser.status,
+            used_traffic=dbuser.used_traffic,
+            data_limit=dbuser.data_limit,
+            expire=dbuser.expire,
+            data_limit_reset_strategy=dbuser.data_limit_reset_strategy,
+            device_limit=dbuser.device_limit,
+            bs_monthly_used=dbuser.bs_monthly_used,
+            bs_monthly_limit_total=dbuser.bs_monthly_limit_total,
+        )
+        page_devices = json.loads(serialized_devices)
+    else:
+        page_user = UserResponse.model_validate(dbuser)
+        page_devices = devices
     return {
-        "user": UserResponse.model_validate(dbuser),
+        "user": page_user,
         "show_bs_traffic": show_bs_traffic,
-        "devices": devices,
-        "devices_json": devices_json(devices),
+        "devices": page_devices,
+        "devices_json": serialized_devices,
         "token": token,
         "sub_path": XRAY_SUBSCRIPTION_PATH,
         "web_url": (bot_settings.get("web_url") or "").strip(),
         "bot_url": bot_settings["bot_url"],
+        "service_name": ((dbuser.bot.title or "").strip() if dbuser.bot else "") or "VPN",
         "show_ads": bool(bot_settings.get("show_ads", True)),
         "pay_url": resolve_pay_url(bot_settings),
         "client_apps": build_client_apps_view(crud.get_global_setting(db, CLIENT_APPS_KEY)),

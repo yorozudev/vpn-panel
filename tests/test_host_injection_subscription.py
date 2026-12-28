@@ -3,6 +3,7 @@
 import json
 from collections import defaultdict
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -34,10 +35,13 @@ def scenario(
     template=None,
     conf=None,
     source_changes=None,
+    source_b_network="grpc",
     recipient_changes=None,
     bs=None,
     subset=None,
     tags=None,
+    per_tunnel=False,
+    torrent=None,
 ):
     a = {
         **_host("same.example", node_ids=[1], remark="AU-1"),
@@ -66,7 +70,7 @@ def scenario(
         (a if i == 1 else b).update(changes)
     r.update(recipient_changes or {})
     inbound_a = _inbound()
-    inbound_b = {**_inbound(), "network": "grpc", "path": "/service", "pbk": "other-key"}
+    inbound_b = {**_inbound(), "network": source_b_network, "path": "/service", "pbk": "other-key"}
     monkeypatch.setattr(
         share.xray, "config", SimpleNamespace(inbounds_by_tag={"tcp": inbound_a, "grpc": inbound_b}), raising=False
     )
@@ -81,6 +85,8 @@ def scenario(
         conf,
         bs=bs,
         subset=subset,
+        **({"per_tunnel": True} if per_tunnel else {}),
+        torrent=torrent,
     )
     return conf, output
 
@@ -105,6 +111,70 @@ def test_mixed_transports_sni_ports_and_same_address(monkeypatch):
 def test_unavailable_source_is_not_injected(monkeypatch, changes):
     conf, _ = scenario(monkeypatch, source_changes={2: changes})
     assert len(endpoints(conf)) == 1
+
+
+def test_information_placeholder_is_not_an_injection_source(monkeypatch):
+    conf, _ = scenario(monkeypatch, source_changes={1: {"is_placeholder": True, "is_hidden": False}})
+
+    assert len(endpoints(conf)) == 1
+    assert endpoints(conf)[0]["settings"]["vnext"][0]["port"] == 9443
+    assert conf.config[0]["outbounds"][0]["settings"]["vnext"][0]["address"] == "198.18.0.1"
+
+
+@pytest.mark.parametrize("personal_host_ids", [frozenset(), frozenset({1})])
+def test_torrent_on_one_source_stubs_whole_location(monkeypatch, personal_host_ids):
+    """Блокировка ноды закрывает композицию и при персональном ограничении того же источника."""
+    from app.subscription.torrent_context import TorrentContext
+
+    torrent = TorrentContext(frozenset({9}), "Торрент", personal_host_ids)
+    conf, _ = scenario(
+        monkeypatch,
+        torrent=torrent,
+        source_changes={1: {"node_ids": [9]}, 2: {"node_ids": [2]}},
+    )
+    assert conf.config[0]["remarks"] == "Торрент"
+    assert conf.config[0]["outbounds"] == [{"tag": "proxy", "protocol": "blackhole"}]
+
+
+def test_torrent_on_the_recipient_node_stubs_whole_location(monkeypatch):
+    """Нода получателя сборного профиля закрывает локацию до сборки источников."""
+    from app.subscription.torrent_context import TorrentContext
+
+    torrent = TorrentContext(frozenset({9}), "Торрент")
+    conf, _ = scenario(
+        monkeypatch,
+        torrent=torrent,
+        recipient_changes={"node_ids": [9]},
+        source_changes={1: {"node_ids": [1]}, 2: {"node_ids": [2]}},
+    )
+    dumped = json.dumps(conf.config)
+    assert conf.config[0]["remarks"] == "Торрент"
+    assert conf.config[0]["outbounds"] == [{"tag": "proxy", "protocol": "blackhole"}]
+    assert "same.example" not in dumped
+    assert "au1.example" not in dumped
+    assert "au2.example" not in dumped
+
+
+def test_torrent_blocks_only_the_location_that_uses_the_node(monkeypatch):
+    from app.subscription.torrent_context import TorrentContext
+
+    blocked = _host("a.example", "b.example", node_ids=[1, 2], remark="Germany")
+    other = _host("c.example", node_ids=[3], remark="Finland")
+    inbound = _inbound()
+    monkeypatch.setattr(share.xray, "config", SimpleNamespace(inbounds_by_tag={"tcp": inbound}), raising=False)
+    monkeypatch.setattr(share.xray, "hosts", {"tcp": [blocked, other]}, raising=False)
+    conf = V2rayJsonConfig(configs={1: deepcopy(FILE_TEMPLATE)}, default_id=1)
+    protocol = _Protocol()
+    share.process_inbounds_and_tags(
+        {protocol: ["tcp"]},
+        {protocol: _ProxySettings()},
+        defaultdict(lambda: "<missing>", BOT_USERNAME="probe-bot"),
+        conf,
+        torrent=TorrentContext(frozenset({1}), "Торрент"),
+    )
+    assert [item["remarks"] for item in conf.config] == ["Торрент", "Finland"]
+    assert "a.example" not in json.dumps(conf.config)
+    assert "b.example" not in json.dumps(conf.config)
 
 
 def test_bs_source_excluded_and_all_blocked_stub(monkeypatch):
@@ -271,7 +341,7 @@ def test_distinct_protocols_use_current_user_credentials(monkeypatch, allow_troj
             is_json=True,
             template_for=lambda h: FILE_TEMPLATE,
         )
-        selected, _, _ = compose_endpoints(next(c for c in candidates if c["host"]["id"] == 3), candidates)
+        selected, _, _, _ = compose_endpoints(next(c for c in candidates if c["host"]["id"] == 3), candidates)
         conf = V2rayJsonConfig(configs={1: deepcopy(FILE_TEMPLATE)}, default_id=1)
         conf.add_composed("mixed", selected)
         out = conf.config[0]["outbounds"]
@@ -305,3 +375,392 @@ def test_invalid_final_tag_graph_omits_only_composite(monkeypatch, kind):
     conf, _ = scenario(monkeypatch, template=template, source_changes={1: {"is_hidden": False}})
     # Ordinary source remains compatible; a broken composed document is not emitted.
     assert len(conf.config) == 1 and conf.config[0]["remarks"] == "AU-1"
+
+
+def test_per_tunnel_retains_source_transport_and_fragment(monkeypatch):
+    conf, _ = scenario(monkeypatch, per_tunnel=True, source_changes={2: {"fragment_setting": "10-20,1-2,tlshello"}})
+    profiles = json.loads(conf.render())
+    assert len(profiles) == 2
+    for profile in profiles:
+        assert [(entry["protocol"], entry["listen"], entry["port"]) for entry in profile["inbounds"]] == [
+            ("socks", "127.0.0.1", 10808),
+            ("http", "127.0.0.1", 10809),
+        ]
+        assert profile["inbounds"][0]["settings"]["udp"] is True
+        assert profile["routing"]["rules"] == [
+            *FILE_TEMPLATE["routing"]["rules"],
+            {"type": "field", "network": "tcp,udp", "outboundTag": profile["outbounds"][0]["tag"]},
+        ]
+    first, second = profiles
+    assert first["remarks"] != second["remarks"]
+    assert first["outbounds"][1:] == FILE_TEMPLATE["outbounds"]
+    proxy, helper, *auxiliary = second["outbounds"]
+    assert auxiliary == FILE_TEMPLATE["outbounds"]
+    assert proxy["streamSettings"]["realitySettings"]["serverName"] == "au2.example"
+    assert proxy["streamSettings"]["sockopt"]["dialerProxy"] == helper["tag"]
+    assert helper["settings"]["fragment"]["length"] == "10-20"
+
+
+def test_per_tunnel_respects_bot_access(monkeypatch):
+    conf, _ = scenario(monkeypatch, per_tunnel=True, source_changes={2: {"bot_usernames": ["foreign"]}})
+    assert len(conf.config) == 1
+    assert "au2.example" not in json.dumps(conf.config)
+
+
+@pytest.mark.parametrize("per_tunnel", [False, True])
+@pytest.mark.parametrize("network", ["xhttp", "splithttp", "grpc"])
+def test_vless_flow_in_subscriptions(monkeypatch, per_tunnel, network):
+    user_settings = _ProxySettings().model_dump()
+    monkeypatch.setattr(_ProxySettings, "model_dump", lambda _self: {**user_settings, "flow": "xtls-rprx-vision"})
+    conf, _ = scenario(monkeypatch, per_tunnel=per_tunnel, source_b_network=network)
+    proxy_users = [
+        outbound["settings"]["vnext"][0]["users"][0]
+        for profile in json.loads(conf.render())
+        for outbound in profile["outbounds"]
+        if outbound["protocol"] == "vless"
+    ]
+    tcp_user, other_user = proxy_users
+    assert tcp_user["flow"] == "xtls-rprx-vision"
+    if network == "grpc":
+        assert other_user["flow"] is None
+    else:
+        assert "flow" not in other_user
+
+
+def test_probe_includes_every_own_address_and_only_allowed_injected_sources(monkeypatch):
+    class NoPersonalSelection:
+        def pick(self, *args, **kwargs):
+            pytest.fail("Probe applied personal address selection")
+
+    conf, _ = scenario(
+        monkeypatch,
+        per_tunnel=True,
+        directive=injection((2,), addVirtualHostAsOutbound=True),
+        recipient_changes={"address": ["nl04.test", "nl05.test"]},
+        subset=NoPersonalSelection(),
+    )
+    addresses = [entry["outbounds"][0]["settings"]["vnext"][0]["address"] for entry in conf.config]
+    assert addresses == ["nl04.test", "nl05.test", "same.example"]
+    assert len({entry["remarks"] for entry in conf.config}) == 3
+
+
+def test_inject_only_location_uses_panel_names_in_probe_subscription(monkeypatch):
+    kwargs = {
+        "recipient_changes": {"address": [], "node_ids": [], "remark": "Нидерланды"},
+        "source_changes": {
+            1: {"remark": "Нидерланды Inject 1"},
+            2: {"remark": "Нидерланды Inject 2", "address": ["same.example", "other.example"]},
+        },
+    }
+    ordinary, _ = scenario(monkeypatch, **kwargs)
+    probe, _ = scenario(monkeypatch, per_tunnel=True, **kwargs)
+
+    assert [profile["remarks"] for profile in ordinary.config] == ["Нидерланды"]
+    assert [profile["remarks"] for profile in probe.config] == [
+        "Нидерланды Inject 1",
+        "Нидерланды Inject 2 · same.example",
+        "Нидерланды Inject 2 · other.example",
+    ]
+
+
+@pytest.mark.parametrize("balancing", [None, {}])
+def test_inject_only_without_explicit_strategy_routes_proxy_in_both_subscriptions(monkeypatch, balancing):
+    directive = injection()
+    directive["injectHosts"][0].update(tagPrefix="edge", selectFrom="HIDDEN")
+    template = deepcopy(FILE_TEMPLATE)
+    template["routing"] = {"rules": [{"type": "field", "domain": ["domain:example.org"], "outboundTag": "proxy"}]}
+    kwargs = {
+        "directive": directive,
+        "template": template,
+        "recipient_changes": {
+            "address": [],
+            "node_ids": [],
+            "balancer_nodes_source": "selected",
+            "balancing": balancing,
+        },
+    }
+
+    ordinary, _ = scenario(monkeypatch, **kwargs)
+    probe, _ = scenario(monkeypatch, per_tunnel=True, **kwargs)
+
+    assert len(ordinary.config) == 1
+    ordinary_routing = ordinary.config[0]["routing"]
+    assert ordinary_routing["rules"][0]["balancerTag"] == ordinary_routing["balancers"][0]["tag"]
+    assert len(probe.config) == 2
+    for profile in probe.config:
+        rule = profile["routing"]["rules"][0]
+        assert rule["domain"] == ["domain:example.org"]
+        assert rule["outboundTag"] == profile["outbounds"][0]["tag"]
+        assert rule["outboundTag"].startswith("edge")
+        assert "balancers" not in profile["routing"]
+
+
+def test_probe_inherits_location_document_and_routes_to_one_tunnel(monkeypatch):
+    directive = injection((1,))
+    directive["injectHosts"].append(
+        {"selector": {"type": "ids", "values": [2]}, "selectFrom": "ALL", "tagPrefix": "backup"}
+    )
+    location = {
+        **deepcopy(FILE_TEMPLATE),
+        "dns": {"servers": ["localhost"]},
+        "log": {"loglevel": "error"},
+        "inbounds": [{"tag": "local", "protocol": "socks", "port": 1080, "listen": "127.0.0.2"}],
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "rules": [
+                {"type": "field", "domain": ["domain:local.example"], "outboundTag": "direct"},
+                {"type": "field", "domain": ["domain:blocked.example"], "outboundTag": "block"},
+                {"type": "field", "domain": ["domain:backup.example"], "outboundTag": "backup"},
+                {"type": "field", "network": "tcp,udp", "balancerTag": "vpn"},
+            ],
+            "balancers": [{"tag": "vpn", "selector": ["proxy"], "fallbackTag": "backup"}],
+        },
+        "observatory": {"subjectSelector": ["backup"], "probeInterval": "41s"},
+    }
+    before = deepcopy(location)
+    conf = V2rayJsonConfig(configs={1: deepcopy(FILE_TEMPLATE), 2: location}, default_id=1)
+
+    scenario(monkeypatch, conf=conf, directive=directive, recipient_changes={"client_config_id": 2}, per_tunnel=True)
+
+    assert len(conf.config) == 2
+    for profile, tag, sni in zip(conf.config, ("proxy", "backup"), ("au1.example", "au2.example")):
+        for key in ("dns", "log", "inbounds"):
+            assert profile[key] == location[key]
+        assert profile["routing"]["domainStrategy"] == "IPIfNonMatch"
+        assert profile["routing"]["rules"] == [
+            *location["routing"]["rules"][:2],
+            {**location["routing"]["rules"][2], "outboundTag": tag},
+            {"type": "field", "network": "tcp,udp", "outboundTag": tag},
+        ]
+        assert not profile["routing"].get("balancers")
+        proxy, *auxiliary = profile["outbounds"]
+        assert proxy["tag"] == tag
+        assert proxy["streamSettings"]["realitySettings"]["serverName"] == sni
+        assert auxiliary == location["outbounds"]
+        assert profile["observatory"] == {"subjectSelector": [tag], "probeInterval": "41s"}
+    assert location == before
+
+
+def test_probe_with_bundled_template_keeps_proxy_listeners_local(monkeypatch):
+    template = json.loads((Path(__file__).parents[1] / "app/templates/v2ray/default.json").read_text())
+    conf, _ = scenario(monkeypatch, template=template, per_tunnel=True)
+
+    for profile in conf.config:
+        assert profile["inbounds"] == [{**inbound, "listen": "127.0.0.1"} for inbound in template["inbounds"]]
+        assert profile["dns"] == template["dns"]
+    assert len(conf.config) == 2
+
+
+def test_probe_avoids_template_and_participant_tag_collisions(monkeypatch):
+    template = deepcopy(FILE_TEMPLATE)
+    template["outbounds"].extend([{"tag": "proxy", "protocol": "freedom"}, {"tag": "_dialer", "protocol": "freedom"}])
+    directive = injection()
+    directive["injectHosts"][0]["tagPrefix"] = "dialer"
+    conf, _ = scenario(
+        monkeypatch,
+        template=template,
+        directive=directive,
+        per_tunnel=True,
+        source_changes={1: {"fragment_setting": "10-20,1-2,tlshello"}},
+    )
+
+    assert len(conf.config) == 2
+    vpn, helper, *auxiliary = conf.config[0]["outbounds"]
+    assert vpn["tag"] == "dialer"
+    assert helper["tag"] not in {"dialer", "dialer-2", "proxy", "_dialer"}
+    assert vpn["streamSettings"]["sockopt"]["dialerProxy"] == helper["tag"]
+    assert auxiliary == template["outbounds"]
+
+
+@pytest.mark.parametrize("broken", [{"routing": {"rules": None}}, {"outbounds": None}])
+def test_probe_isolates_malformed_location_document(monkeypatch, caplog, broken):
+    conf = V2rayJsonConfig(configs={1: deepcopy(FILE_TEMPLATE), 2: broken}, default_id=1)
+    scenario(
+        monkeypatch,
+        conf=conf,
+        recipient_changes={"client_config_id": 2},
+        source_changes={1: {"is_hidden": False}},
+        per_tunnel=True,
+    )
+
+    assert [profile["remarks"] for profile in conf.config] == ["AU-1"]
+    assert "Host 3: invalid_probe_template" in caplog.text
+
+
+def test_probe_remarks_distinguish_reused_sources_and_identical_names(monkeypatch):
+    conf, _ = scenario(
+        monkeypatch,
+        per_tunnel=True,
+        source_changes={1: {"is_hidden": False, "remark": "Inject"}, 2: {"remark": "Inject"}},
+    )
+    names = [profile["remarks"] for profile in conf.config]
+
+    assert len(set(names)) == len(names) == 3
+    assert all(name.startswith("Inject · ") for name in names)
+    assert sum("Auto" in name for name in names) == 2
+
+
+def test_probe_checks_reused_source_once(monkeypatch):
+    directive = injection((2,))
+    directive["injectHosts"].append({**directive["injectHosts"][0], "tagPrefix": "backup"})
+    conf, _ = scenario(monkeypatch, per_tunnel=True, directive=directive)
+    assert len(conf.config) == 1
+
+
+def test_recipient_tunnel_pin_keeps_selected_source_transport(monkeypatch):
+    from app.subscription.address_context import AddressContext
+
+    subset = AddressContext(user_id=7, enabled=True, tunnel_pins={3: {(2, 1)}})
+    conf, _ = scenario(monkeypatch, subset=subset, source_changes={2: {"entry_node_ids": {"same.example": 1}}})
+    assert len(endpoints(conf)) == 1
+    assert endpoints(conf)[0]["streamSettings"]["realitySettings"]["serverName"] == "au2.example"
+    conf, _ = scenario(monkeypatch, subset=subset, source_changes={2: {"bot_usernames": ["foreign"]}})
+    assert len(endpoints(conf)) == 1
+    assert endpoints(conf)[0]["streamSettings"]["realitySettings"]["serverName"] == "au1.example"
+
+
+def test_tunnel_pin_preserves_manual_routing_tags(monkeypatch):
+    from app.subscription.address_context import AddressContext
+
+    directive = injection((1,))
+    directive["injectHosts"].append(
+        {"selector": {"type": "ids", "values": [2]}, "selectFrom": "ALL", "tagPrefix": "backup"}
+    )
+    template = deepcopy(FILE_TEMPLATE)
+    template["routing"] = {
+        "balancers": [{"tag": "manual", "selector": ["proxy"], "fallbackTag": "backup"}],
+        "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "manual"}],
+    }
+    conf, _ = scenario(
+        monkeypatch,
+        directive=directive,
+        template=template,
+        subset=AddressContext(user_id=1, tunnel_pins={3: {(2, 7)}}),
+        source_changes={2: {"entry_node_ids": {"same.example": 7}}},
+    )
+    assert len(conf.config) == 1
+    assert {o["tag"] for o in endpoints(conf)} == {"proxy", "backup"}
+    assert {o["streamSettings"]["realitySettings"]["serverName"] for o in endpoints(conf)} == {"au2.example"}
+
+
+def test_probe_transport_stays_stable_across_reads(monkeypatch):
+    import tests.test_host_injection_subscription as module
+
+    inbound = {**_inbound(), "sids": ["ff", "aa"]}
+    monkeypatch.setattr(module, "_inbound", lambda: inbound)
+    changes = {
+        2: {
+            "address": ["*.proxy.example"],
+            "sni": ["*.edge.example", "z.example"],
+            "host": ["z.example", "a.example"],
+            "port": "8443,443",
+            "random_user_agent": True,
+        }
+    }
+    first, _ = scenario(monkeypatch, per_tunnel=True, source_changes=changes)
+    second, _ = scenario(monkeypatch, per_tunnel=True, source_changes=changes)
+    assert first.config == second.config
+    proxy = first.config[1]["outbounds"][0]
+    assert proxy["streamSettings"]["realitySettings"]["shortId"] == "aa"
+    assert proxy["settings"]["vnext"][0]["address"].endswith(".proxy.example")
+
+
+def test_probe_keeps_reachable_source_when_recipient_is_blocked(monkeypatch):
+    conf, _ = scenario(
+        monkeypatch,
+        per_tunnel=True,
+        bs=BsContext(frozenset({1}), "BS limit"),
+        recipient_changes={"node_ids": [1]},
+        source_changes={2: {"node_ids": [2]}},
+        directive=injection(addVirtualHostAsOutbound=True),
+    )
+    assert len(conf.config) == 1
+    assert conf.config[0]["outbounds"][0]["streamSettings"]["realitySettings"]["serverName"] == "au2.example"
+
+
+def test_personal_torrent_keeps_other_composite_source(monkeypatch):
+    from app.subscription.torrent_context import TorrentContext
+
+    conf, _ = scenario(monkeypatch, torrent=TorrentContext(frozenset(), "Торрент", frozenset({1})))
+    assert [o["streamSettings"]["realitySettings"]["serverName"] for o in endpoints(conf)] == ["au2.example"]
+
+
+def test_personal_restriction_keeps_explicit_second_tag(monkeypatch):
+    from app.subscription.torrent_context import TorrentContext
+
+    template = deepcopy(FILE_TEMPLATE)
+    template["routing"]["rules"].insert(0, dict(type="field", domain=["example.org"], outboundTag="proxy-2"))
+    conf, _ = scenario(monkeypatch, template=template, torrent=TorrentContext(frozenset(), "blocked", frozenset({1})))
+    assert endpoints(conf)[0]["tag"] == "proxy-2"
+
+
+@pytest.mark.parametrize("keep_other_balancer", [False, True])
+def test_personal_restriction_denies_routes_to_emptied_manual_balancer(monkeypatch, keep_other_balancer):
+    """Маршруты к опустевшему балансировщику ведут в blackhole, доступный источник остаётся."""
+    from app.subscription.torrent_context import TorrentContext
+
+    template = deepcopy(FILE_TEMPLATE)
+    remaining = {"tag": "remaining", "selector": ["proxy"], "strategy": {"type": "random"}}
+    allowed_rule = {"type": "field", "network": "tcp", "outboundTag": "proxy"}
+    if keep_other_balancer:
+        allowed_rule.pop("outboundTag")
+        allowed_rule["balancerTag"] = remaining["tag"]
+    blocked_rule = {"type": "field", "domain": ["blocked.example"], "balancerTag": "second-only"}
+    template["routing"] = {
+        "balancers": [
+            {"tag": "second-only", "selector": ["proxy-2"], "fallbackTag": "direct"},
+            *([remaining] if keep_other_balancer else []),
+        ],
+        "rules": [blocked_rule, allowed_rule],
+    }
+
+    conf, _ = scenario(monkeypatch, template=template, torrent=TorrentContext(frozenset(), "blocked", frozenset({2})))
+
+    assert len(conf.config) == 1
+    profile = conf.config[0]
+    assert [o["tag"] for o in endpoints(conf)] == ["proxy"]
+    assert "au2.example" not in json.dumps(profile)
+    rewritten_rule, unchanged_rule = profile["routing"]["rules"]
+    assert unchanged_rule == allowed_rule
+    assert rewritten_rule["domain"] == blocked_rule["domain"]
+    assert "balancerTag" not in rewritten_rule
+    deny = next(o for o in profile["outbounds"] if o["tag"] == rewritten_rule["outboundTag"])
+    assert deny["protocol"] == "blackhole"
+    assert profile["routing"].get("balancers", []) == ([remaining] if keep_other_balancer else [])
+
+
+def test_denied_source_rewrites_template_proxy_references(monkeypatch):
+    """Шаблонные цепочки закрываются, второй разрешённый маршрут остаётся."""
+    from app.subscription.torrent_context import TorrentContext
+
+    template = deepcopy(FILE_TEMPLATE)
+    template["outbounds"].extend(
+        [
+            dict(tag="chain", protocol="freedom", proxySettings={"tag": "proxy-2"}),
+            dict(tag="dial", protocol="freedom", streamSettings={"sockopt": {"dialerProxy": "proxy-2"}}),
+        ]
+    )
+    conf, _ = scenario(monkeypatch, template=template, torrent=TorrentContext(frozenset(), "", frozenset({2})))
+    assert len(conf.config) == 1
+    out = {o["tag"]: o for o in conf.config[0]["outbounds"]}
+    deny = out["chain"]["proxySettings"]["tag"]
+    assert out["dial"]["streamSettings"]["sockopt"]["dialerProxy"] == deny
+    assert out[deny]["protocol"] == "blackhole"
+    assert out["proxy"]["protocol"] == "vless"
+
+
+def test_denial_tag_avoids_allowed_prefix(monkeypatch):
+    """Служебный blackhole не должен попадать в выборку разрешённого префикса."""
+    from app.subscription.torrent_context import TorrentContext
+
+    prefix = "__npvpn_torrent_denied"
+    directive = injection()
+    directive["injectHosts"][0]["tagPrefix"] = prefix
+    template = deepcopy(FILE_TEMPLATE)
+    template["routing"] = {"rules": [dict(type="field", network="tcp", outboundTag=prefix + "-2")]}
+    conf, _ = scenario(
+        monkeypatch, directive=directive, template=template, torrent=TorrentContext(frozenset(), "", frozenset({2}))
+    )
+    assert len(conf.config) == 1
+    assert endpoints(conf)[0]["tag"] == prefix
+    assert not conf.config[0]["routing"]["rules"][0]["outboundTag"].startswith(prefix)

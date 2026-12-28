@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.subscription.address_context import AddressContext, settings_from_host
 from app.subscription.bs_context import ZERO_STUB, BsContext
+from app.subscription.torrent_context import TorrentContext
 from app.xray.host_addresses import host_allowed_for_bot
 from app.xray.host_injection import resolve_host_injection
 
@@ -21,6 +23,8 @@ class Endpoint:
     address: str
     inbound: dict
     settings: dict
+    node_id: int | None = None
+    denied: bool = False
 
 
 def prepare_candidates(
@@ -35,8 +39,20 @@ def prepare_candidates(
     bs=None,
     stub=None,
     subset=None,
+    per_tunnel: bool = False,
+    panel_bot_count: int | None = None,
+    torrent=None,
 ) -> list[dict]:
+    choose = min if per_tunnel else random.choice
+
+    def expand_wildcard(value: str) -> str:
+        if "*" not in value:
+            return value
+        salt = hashlib.sha256(value.encode()).hexdigest()[:16] if per_tunnel else secrets.token_hex(8)
+        return value.replace("*", salt)
+
     bs = bs or BsContext.empty()
+    torrent = torrent or TorrentContext.empty()
     stub = stub or ZERO_STUB
     subset = subset or AddressContext.disabled()
     _inbounds = []
@@ -63,10 +79,26 @@ def prepare_candidates(
             format_variables.update({"TRANSPORT": inbound["network"]})
             for host in hosts_by_tag.get(tag, []):
                 allowed_bot_usernames = host.get("bot_usernames") or []
-                if not host_allowed_for_bot(allowed_bot_usernames, user_bot_username):
+                if not host_allowed_for_bot(
+                    allowed_bot_usernames,
+                    user_bot_username,
+                    panel_bot_count=panel_bot_count,
+                    legacy_user=bool(format_variables.get("LEGACY_PANEL_ACCESS")),
+                    legacy_host=bool(host.get("legacy_panel_access")),
+                ):
                     continue
 
                 if host.get("is_disabled"):
+                    continue
+                if host.get("is_placeholder"):
+                    candidates.append(
+                        {
+                            "order": host.get("order", 0),
+                            "host": host,
+                            "is_placeholder": True,
+                            "remark": host["remark"].format_map(format_variables),
+                        }
+                    )
                     continue
                 try:
                     injection = resolve_host_injection(host.get("host_injection"), template_for(host))
@@ -78,17 +110,15 @@ def prepare_candidates(
                 sni = ""
                 sni_list = host["sni"] or inbound["sni"]
                 if sni_list:
-                    salt = secrets.token_hex(8)
-                    sni = random.choice(sni_list).replace("*", salt)
+                    sni = expand_wildcard(choose(sni_list))
 
                 if sids := inbound.get("sids"):
-                    host_inbound["sid"] = random.choice(sids)
+                    host_inbound["sid"] = choose(sids)
 
                 req_host = ""
                 req_host_list = host["host"] or inbound["host"]
                 if req_host_list:
-                    salt = secrets.token_hex(8)
-                    req_host = random.choice(req_host_list).replace("*", salt)
+                    req_host = expand_wildcard(choose(req_host_list))
 
                 address = ""
                 address_list = host["address"]
@@ -114,8 +144,7 @@ def prepare_candidates(
                     )
                 balanced = is_json and address_list and (len(address_list) > 1 or host.get("balancing") is not None)
                 if address_list and not balanced:
-                    salt = secrets.token_hex(8)
-                    address = random.choice(address_list).replace("*", salt)
+                    address = expand_wildcard(choose(address_list))
 
                 if host["path"] is not None:
                     path = host["path"].format_map(format_variables)
@@ -152,9 +181,14 @@ def prepare_candidates(
                     if config_id is not None:
                         add_kwargs["client_config_id"] = config_id
 
+                torrent_personal = host.get("id") in torrent.host_ids
+                torrent_node_blocked = torrent.affects_node(host)
                 candidate = {
                     "order": host.get("order", 0),
                     "blocked": bs.is_blocked(host),
+                    "torrent_blocked": torrent_personal or torrent_node_blocked,
+                    "torrent_personal": torrent_personal,
+                    "torrent_node_blocked": torrent_node_blocked,
                     "host": host,
                     "injection": injection,
                     "host_inbound": host_inbound,
@@ -166,24 +200,30 @@ def prepare_candidates(
                 }
                 if candidate["balanced"]:
                     candidate["addresses"] = [
-                        addr.replace("*", secrets.token_hex(8)).format_map(format_variables) for addr in address_list
+                        expand_wildcard(addr).format_map(format_variables) for addr in address_list
                     ]
                 else:
                     candidate["address"] = address.format_map(format_variables)
                 resolved = candidate.get("addresses", [candidate.get("address", "")])
                 if injection:
-                    resolved = [
-                        addr.replace("*", secrets.token_hex(8)).format_map(format_variables) for addr in address_list
-                    ]
+                    resolved = [expand_wildcard(addr).format_map(format_variables) for addr in address_list]
+                entry_ids = host.get("entry_node_ids", {})
                 candidate["endpoints"] = [
-                    Endpoint(host.get("id"), addr, host_inbound, settings.model_dump()) for addr in resolved if addr
+                    Endpoint(host.get("id"), addr, host_inbound, candidate["settings"], entry_ids.get(addr))
+                    for addr in resolved
+                    if addr
                 ]
+                if getattr(subset, "tunnel_pins", None):
+                    candidate["full_endpoints"] = [
+                        Endpoint(host.get("id"), addr, host_inbound, candidate["settings"], node_id)
+                        for addr, node_id in entry_ids.items()
+                    ]
                 candidates.append(candidate)
 
     return candidates
 
 
-def compose_endpoints(recipient, candidates):
+def compose_endpoints(recipient, candidates, *, targets=None):
     """Не рекурсивный инжект: только разрешённые endpoints, без чужих шаблонов."""
     from time import monotonic
 
@@ -200,17 +240,27 @@ def compose_endpoints(recipient, candidates):
     has_bs = False
     blocked = False
     unavailable = False
+    torrent_blocked = False
+    personal_excluded = False
 
     def add_source(item, prefix=None, name=None):
-        nonlocal blocked, has_bs, unavailable
+        nonlocal blocked, has_bs, unavailable, torrent_blocked, personal_excluded
+        if item.get("torrent_node_blocked", False):
+            torrent_blocked = True
+            return
+        personal = item.get("torrent_personal", False)
+        personal_excluded = personal_excluded or personal
         if item["blocked"]:
             blocked = True
             return
-        if not item["endpoints"]:
+        endpoints = item["endpoints"]
+        if targets:
+            endpoints = [e for e in item.get("full_endpoints", endpoints) if (e.host_id, e.node_id) in targets]
+        if not endpoints:
             unavailable = True
             return
         has_bs = has_bs or item["host"].get("is_bs", False)
-        for index, endpoint in enumerate(item["endpoints"]):
+        for index, endpoint in enumerate(endpoints):
             if prefix is not None:
                 count = counts.get(prefix, 0) + 1
                 counts[prefix] = count
@@ -220,6 +270,8 @@ def compose_endpoints(recipient, candidates):
             if not tag or not tag.strip() or tag in used:
                 raise InjectionError("outbound_tag_collision")
             used.add(tag)
+            if personal:
+                endpoint = replace(endpoint, denied=True)
             selected.append((tag, endpoint))
             if len(selected) > MAX_ENDPOINTS:
                 raise InjectionError("too_many_endpoints")
@@ -242,4 +294,6 @@ def compose_endpoints(recipient, candidates):
                 continue
             name = host.get("group_tag") if group.useHostTagAsTag else None
             add_source(item, prefix=group.tagPrefix, name=name or host.get("remark"))
-    return selected, has_bs, blocked and not unavailable
+    if torrent_blocked or (personal_excluded and all(ep.denied for _, ep in selected)):
+        return [], False, False, True
+    return selected, has_bs, blocked and not unavailable, False

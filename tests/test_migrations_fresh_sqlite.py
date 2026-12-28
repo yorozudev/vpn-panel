@@ -66,6 +66,43 @@ def test_fresh_sqlite_reaches_head(alembic_cfg):
     engine = _engine(alembic_cfg)
     try:
         assert _current_revision(engine) == heads[0]
+        inspector = sa.inspect(engine)
+        columns = {col["name"] for col in inspector.get_columns("nodes")}
+        assert "control_session_id" in columns
+        assert "torrent_user_blocks" in inspector.get_table_names()
+        host_columns = {col["name"] for col in inspector.get_columns("hosts")}
+        assert "managed_route_id" in host_columns
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("installed_revision", ["9a2653f4d190", "a91c3e7b4d20", "791ec3882190", "2554abcd0002"])
+def test_torrent_blocks_and_managed_routes_upgrade_from_either_head(alembic_cfg, installed_revision):
+    command.upgrade(alembic_cfg, installed_revision)
+    command.upgrade(alembic_cfg, "head")
+
+    engine = _engine(alembic_cfg)
+    try:
+        assert _current_revision(engine) == ScriptDirectory.from_config(alembic_cfg).get_current_head()
+        inspector = sa.inspect(engine)
+        assert "torrent_user_blocks" in inspector.get_table_names()
+        assert "linked_at" in {column["name"] for column in inspector.get_columns("user_devices")}
+        assert "managed_route_id" in {column["name"] for column in inspector.get_columns("hosts")}
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("installed_revision", ["6e482dae1d73", "cb6ea1321a6a"])
+def test_managed_routes_and_node_deletion_upgrade_from_either_branch(alembic_cfg, installed_revision):
+    command.upgrade(alembic_cfg, installed_revision)
+    command.upgrade(alembic_cfg, "head")
+
+    engine = _engine(alembic_cfg)
+    try:
+        assert _current_revision(engine) == ScriptDirectory.from_config(alembic_cfg).get_current_head()
+        inspector = sa.inspect(engine)
+        assert "deletion_pending" in {column["name"] for column in inspector.get_columns("nodes")}
+        assert "managed_route_id" in {column["name"] for column in inspector.get_columns("hosts")}
     finally:
         engine.dispose()
 
@@ -108,5 +145,22 @@ def test_8908_downgrade_on_sqlite(alembic_cfg):
         inspector = sa.inspect(engine)
         assert "owner_bot_id" not in {c["name"] for c in inspector.get_columns("nodes")}
         assert "billable" not in {c["name"] for c in inspector.get_columns("bot_bs_daily")}
+    finally:
+        engine.dispose()
+
+
+def test_torrent_rollback_preserves_device_links(alembic_cfg):
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, "2554abcd0002@fad2204f2d98")
+    engine = _engine(alembic_cfg)
+    try:
+        inspector = sa.inspect(engine)
+        assert "linked_at" in {column["name"] for column in inspector.get_columns("user_devices")}
+        assert "torrent_history" not in inspector.get_table_names()
+        assert "torrent_restrictions" not in inspector.get_table_names()
+        # После отката merge-миграции остаются обе независимые ветки; per-device UUID сохранён.
+        with engine.connect() as conn:
+            revisions = set(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars())
+        assert revisions == {"791ec3882190", "dce9d138f3ea"}
     finally:
         engine.dispose()

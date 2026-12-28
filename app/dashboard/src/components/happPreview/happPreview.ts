@@ -6,7 +6,8 @@ export type HappPreviewScenario =
   | "revoked"
   | "unsupported"
   | "device"
-  | "bs";
+  | "bs"
+  | "torrent";
 
 export type HappPreviewHost = {
   remark: string;
@@ -22,7 +23,7 @@ export type HappPreviewServer = {
 };
 
 const SCENARIO_SERVER_FIELD: Record<
-  Exclude<HappPreviewScenario, "normal" | "bs">,
+  Exclude<HappPreviewScenario, "normal" | "bs" | "torrent">,
   SubscriptionMessageServerField
 > = {
   expired: "sub_expired_server_text",
@@ -40,6 +41,7 @@ const SCENARIO_ANNOUNCE_FIELD: Record<
   unsupported: "sub_unsupported_client_announce_text",
   device: "sub_device_limit_announce_text",
   bs: "sub_bs_limit_announce_text",
+  torrent: "sub_torrent_block_announce_text",
 };
 
 export const FIELD_SCENARIO: Record<string, HappPreviewScenario> = {
@@ -54,6 +56,8 @@ export const FIELD_SCENARIO: Record<string, HappPreviewScenario> = {
   sub_device_limit_server_text: "device",
   sub_bs_limit_announce_text: "bs",
   sub_bs_limit_server_text: "bs",
+  sub_torrent_block_announce_text: "torrent",
+  sub_torrent_block_server_text: "torrent",
 };
 
 export function flattenHosts(
@@ -65,25 +69,6 @@ export function flattenHosts(
     hosts.push(...list);
   }
   return hosts.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-}
-
-export function hostsForBot(
-  hosts: HappPreviewHost[],
-  botUsername: string,
-  bsNodeIds: Set<number>
-): Array<HappPreviewHost & { isBs: boolean }> {
-  const username = botUsername.trim().toLowerCase();
-  return hosts
-    .filter((host) => !host.is_disabled)
-    .filter((host) =>
-      (host.bot_usernames || []).some(
-        (name) => name.trim().toLowerCase() === username
-      )
-    )
-    .map((host) => ({
-      ...host,
-      isBs: (host.node_ids || []).some((id) => bsNodeIds.has(id)),
-    }));
 }
 
 export function bsStubRemark(lines: string[]): string {
@@ -98,7 +83,12 @@ export function previewAnnounce(
   if (scenario === "normal") return fallback;
   const key = SCENARIO_ANNOUNCE_FIELD[scenario];
   const text = substitutePlaceholders(String(settings[key] || ""));
-  return text.trim() ? text : fallback;
+  if (!text.trim()) return fallback;
+  if (scenario !== "torrent") return text;
+  return text
+    .replace(/<torrent_duration>/g, "24 ч")
+    .replace(/<torrent_remaining>/g, "1 ч 15 мин")
+    .replace(/<torrent_until>/g, "16.12.2026 12:00:00 UTC");
 }
 
 export function previewServers(
@@ -117,6 +107,15 @@ export function previewServers(
     const stub = bsStubRemark(settings.sub_bs_limit_server_text) || "—";
     return hosts.map((host) =>
       host.isBs
+        ? { name: stub, isStub: true }
+        : { name: host.remark || "—", isStub: false }
+    );
+  }
+  if (scenario === "torrent") {
+    const stub = bsStubRemark(settings.sub_torrent_block_server_text) || "—";
+    if (hosts.length === 0) return [{ name: stub, isStub: true }];
+    return hosts.map((host, index) =>
+      index === 0
         ? { name: stub, isStub: true }
         : { name: host.remark || "—", isStub: false }
     );

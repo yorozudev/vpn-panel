@@ -206,7 +206,10 @@ def test_new_device_over_hard_limit_gets_no_credential(db, add_device):
     dbuser = db.query(User).filter(User.id == 42).one()
     assert (limited, limited_hard, unsupported) == (True, True, False)
     assert user.proxies == {}
-    assert get_user_device_by_hwid(db, dbuser, "hwid-new") is None
+    rejected = get_user_device_by_hwid(db, dbuser, "hwid-new")
+    assert rejected is not None
+    assert rejected.status == "limited"
+    assert rejected.vless_uuid is None
     assert add_device.call_count == 3
 
 

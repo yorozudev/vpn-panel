@@ -45,6 +45,9 @@ XRAY_EXECUTABLE_PATH = config("XRAY_EXECUTABLE_PATH", default="/usr/local/bin/xr
 XRAY_ASSETS_PATH = config("XRAY_ASSETS_PATH", default="/usr/local/share/xray")
 XRAY_EXCLUDE_INBOUND_TAGS = config("XRAY_EXCLUDE_INBOUND_TAGS", default="").split()
 XRAY_THREAD_POOL_SIZE = config("XRAY_THREAD_POOL_SIZE", cast=int, default=20)
+XRAY_GRPC_MAX_RECEIVE_MB = config("XRAY_GRPC_MAX_RECEIVE_MB", cast=int, default=32)
+if not 1 <= XRAY_GRPC_MAX_RECEIVE_MB <= 2047:
+    raise ValueError("XRAY_GRPC_MAX_RECEIVE_MB must be between 1 and 2047 MiB")
 SYNC_INBOUNDS_MAX_CONCURRENCY = config("SYNC_INBOUNDS_MAX_CONCURRENCY", cast=int, default=8)
 SYNC_INBOUNDS_DB_CHUNK_SIZE = config("SYNC_INBOUNDS_DB_CHUNK_SIZE", cast=int, default=200)
 XRAY_SUBSCRIPTION_URL_PREFIX = config("XRAY_SUBSCRIPTION_URL_PREFIX", default="").strip("/")
@@ -258,6 +261,14 @@ SUB_EXPIRED_ANNOUNCE_TEXT = config("SUB_EXPIRED_ANNOUNCE_TEXT", default=_DEFAULT
 SUB_DEVICE_LIMIT_ANNOUNCE_TEXT = config("SUB_DEVICE_LIMIT_ANNOUNCE_TEXT", default=_DEFAULT_SUB_CLIENT_NOTE)
 SUB_UNSUPPORTED_CLIENT_ANNOUNCE_TEXT = config("SUB_UNSUPPORTED_CLIENT_ANNOUNCE_TEXT", default=_DEFAULT_SUB_CLIENT_NOTE)
 SUB_BS_LIMIT_ANNOUNCE_TEXT = config("SUB_BS_LIMIT_ANNOUNCE_TEXT", default=_DEFAULT_SUB_CLIENT_NOTE)
+SUB_TORRENT_BLOCK_ANNOUNCE_TEXT = config(
+    "SUB_TORRENT_BLOCK_ANNOUNCE_TEXT",
+    default=(
+        "Ограничение за торрент действует до <torrent_until>. Осталось на момент обновления подписки — <torrent_remaining>. Остальные локации работают."
+    ),
+)
+# Общий секрет вебхука tblocker. Пустое значение закрывает POST /api/torrent-block.
+TORRENT_WEBHOOK_TOKEN = config("TORRENT_WEBHOOK_TOKEN", default="")
 
 
 def _parse_server_text_list(v):
@@ -284,6 +295,11 @@ SUB_DEVICE_LIMIT_SERVER_TEXT = config(
 SUB_UNSUPPORTED_CLIENT_SERVER_TEXT = config(
     "SUB_UNSUPPORTED_CLIENT_SERVER_TEXT",
     default="Это приложение не поддерживается, Установите другое",
+    cast=lambda v: _parse_server_text_list(v),
+)
+SUB_TORRENT_BLOCK_SERVER_TEXT = config(
+    "SUB_TORRENT_BLOCK_SERVER_TEXT",
+    default="Заблокировано из-за торрента. Подождите окончания блокировки",
     cast=lambda v: _parse_server_text_list(v),
 )
 
@@ -330,6 +346,10 @@ XRAY_NODE_CONNECT_RETRIES = config("XRAY_NODE_CONNECT_RETRIES", cast=int, defaul
 XRAY_NODE_CONNECT_RETRY_DELAY = config("XRAY_NODE_CONNECT_RETRY_DELAY", cast=int, default=10)
 XRAY_NODE_ERROR_RECONNECT_INTERVAL = config("XRAY_NODE_ERROR_RECONNECT_INTERVAL", cast=int, default=60)
 XRAY_NODE_MAX_CONCURRENT_CONNECTS = config("XRAY_NODE_MAX_CONCURRENT_CONNECTS", cast=int, default=10)
+# Xray запущен, но его API молчит: сколько проверок подряд ждать до рестарта
+XRAY_NODE_API_FAILURES_BEFORE_RESTART = config("XRAY_NODE_API_FAILURES_BEFORE_RESTART", cast=int, default=6)
+# и сколько секунд после рестарта не считать неудачи: клиенты переподключаются
+XRAY_NODE_API_RESTART_COOLDOWN = config("XRAY_NODE_API_RESTART_COOLDOWN", cast=int, default=120)
 # Сколько нод реально подключаются одновременно (тяжёлый build+POST). Развязано с
 # XRAY_NODE_MAX_CONCURRENT_CONNECTS (тот — cap планирования на тик health-check).
 XRAY_NODE_CONNECT_CONCURRENCY = config("XRAY_NODE_CONNECT_CONCURRENCY", cast=int, default=4)

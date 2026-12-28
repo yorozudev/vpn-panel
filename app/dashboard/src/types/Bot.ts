@@ -15,7 +15,6 @@ export type Bot = {
 };
 
 export type BotSettings = {
-  sub_update_interval: string;
   sub_support_url: string;
   sub_profile_title: string;
   sub_profile_url: string;
@@ -24,6 +23,7 @@ export type BotSettings = {
   web_url: string;
   bs_extra_reset_pool_on_prolong: boolean;
   show_ads: boolean;
+  subscription_delivery_mode: "standard" | "per_tunnel";
   updated_at?: string;
   managed?: ManagedState | null;
 };

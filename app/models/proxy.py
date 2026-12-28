@@ -174,14 +174,30 @@ class FormatVariables(dict):
         return key.join("{}")
 
 
+class ManagedHostOption(BaseModel):
+    id: int
+    entry_node_id: int
+    entry_node_name: str
+    entry_inbound_tag: str
+    mode: Literal["haproxy", "xray"]
+    public_address: str
+    public_port: int
+    exit_node_id: int
+    exit_node_name: str
+    exit_inbound_tag: str
+    profile_inbound_tag: str
+
+
 class ProxyHost(BaseModel):
+    managed_route_id: int | None = Field(default=None, gt=0)
     # NPVPN-2044: id нужен для upsert в update_hosts. None на запись = новый хост.
     # Класс один на чтение и запись (crud.py: ProxyHost as ProxyHostModify), поэтому
     # id заодно появляется в ответе GET — фронт обязан вернуть его назад, иначе хост
     # будет пересоздан и потеряет пины с отметкой аренды.
     id: int | None = None
     remark: str
-    address: str
+    address: str = ""
+    is_placeholder: bool = False
     port: int | None = Field(None, nullable=True)
     sni: str | None = Field(None, nullable=True)
     host: str | None = Field(None, nullable=True)
@@ -262,6 +278,12 @@ class ProxyHost(BaseModel):
         if v is not None and not isinstance(v, dict):
             raise ValueError("xhttp_extra must be a JSON object")
         return v
+
+    @model_validator(mode="after")
+    def validate_regular_address(self):
+        if not self.is_placeholder and "address" not in self.model_fields_set:
+            raise ValueError("address is required for a regular host")
+        return self
 
     @model_validator(mode="after")
     def validate_finalmask(self):

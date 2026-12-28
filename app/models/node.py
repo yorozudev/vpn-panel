@@ -1,8 +1,10 @@
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import Enum
+from ipaddress import ip_address
 from typing import Literal
 
+import idna
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # Как Grafana unit `bytes` / VPN Nodes / панель хостера: 1 ТБ = 2^40 байт (TiB).
@@ -34,6 +36,15 @@ class NodeStatus(str, Enum):
     disabled = "disabled"
 
 
+class NodeNotFoundError(LookupError):
+    pass
+
+
+class NodeDeletionPendingError(RuntimeError):
+    def __init__(self):
+        super().__init__("Нода уже удаляется")
+
+
 class NodeProtocol(str, Enum):
     rest = "rest"
     rpyc = "rpyc"
@@ -43,6 +54,26 @@ class NodeRole(str, Enum):
     entry = "entry"
     exit = "exit"
     direct = "direct"
+
+
+NodeHostRole = Literal["direct", "entry", "exit", "linked"]
+
+
+class NodeHostSource(BaseModel):
+    host_id: int
+    remark: str
+    roles: list[NodeHostRole]
+
+
+class NodeHostMembership(NodeHostSource):
+    inbound_tag: str
+    is_disabled: bool
+    sources: list[NodeHostSource]
+
+
+class NodeHostInventory(BaseModel):
+    hosts: list[NodeHostMembership]
+    incomplete_host_ids: list[int]
 
 
 class NodeBalancerStrategy(str, Enum):
@@ -61,7 +92,29 @@ class CascadeRouteModel(BaseModel):
     exit_node_id: int
     entry_inbound_tag: str
     cascade_inbound_tag: str
+    exit_address: str | None = None
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("exit_address")
+    @classmethod
+    def _normalize_exit_address(cls, value: str | None) -> str | None:
+        address = (value or "").strip()
+        if not address:
+            return None
+
+        if "%" not in address:
+            try:
+                return str(ip_address(address))
+            except ValueError:
+                pass
+
+        try:
+            ascii_address = idna.encode(address, uts46=True).decode("ascii")
+        except idna.IDNAError:
+            ascii_address = ""
+        if ascii_address and not ascii_address.replace(".", "").isdigit():
+            return ascii_address
+        raise ValueError("Enter an IPv4 address, IPv6 address or hostname without a port")
 
 
 class Node(BaseModel):
@@ -141,6 +194,7 @@ class NodeResponse(Node):
     xray_version: str | None = None
     status: NodeStatus
     message: str | None = None
+    deletion_pending: bool = False
     inbounds: list[str] = []
     role: NodeRole = NodeRole.direct
     cascade_routes: list[CascadeRouteModel] = []

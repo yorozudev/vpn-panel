@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
 
+from app import xray
 from app.db import Session, get_db
 from app.models.admin import Admin
 from app.models.managed import ManagedPushRequest, ManagedStateResponse
@@ -10,26 +11,40 @@ from app.utils import responses
 router = APIRouter(tags=["Managed"], prefix="/api", responses={401: responses._401})
 
 
+@router.post("/managed/bot-settings/bots/{source_bot_id}/revoke")
+def revoke_external_bot(
+    source_bot_id: int, db: Session = Depends(get_db), admin: Admin = Depends(Admin.check_sudo_admin)
+):
+    del admin
+    if not svc.revoke_external_bot(db, source_bot_id):
+        raise HTTPException(status_code=404, detail="external bot not found")
+    return {"source_bot_id": source_bot_id, "revoked": True}
+
+
 @router.put("/managed/{key}/bots/{source_bot_id}", response_model=ManagedStateResponse)
 def push_managed_bot(
     key: str,
     source_bot_id: int,
     payload: ManagedPushRequest,
     db: Session = Depends(get_db),
-    admin: Admin = Depends(Admin.get_current),
+    admin: Admin = Depends(Admin.check_sudo_admin),
 ):
     del admin
     if key not in svc.MANAGED_BOT_SECTIONS:
         raise HTTPException(status_code=404, detail="unknown managed key")
     try:
-        return svc.apply_managed_bot_push(
+        state = svc.apply_managed_bot_push(
             db,
             key,
             source_bot_id,
             data=payload.data,
             version=payload.version,
             source=payload.source,
+            access_token=payload.access_token,
+            rotation_id=payload.rotation_id,
         )
+        xray.hosts.update()
+        return state
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors())
     except svc.AdminSyncDisabledError:
@@ -43,7 +58,7 @@ def get_managed_bot(
     key: str,
     source_bot_id: int,
     db: Session = Depends(get_db),
-    admin: Admin = Depends(Admin.get_current),
+    admin: Admin = Depends(Admin.check_sudo_admin),
 ):
     del admin
     if key not in svc.MANAGED_BOT_SECTIONS:

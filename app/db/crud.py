@@ -2,15 +2,18 @@
 Functions for managing proxy hosts, users, user templates, nodes, and administrative tasks.
 """
 
-from datetime import datetime, timedelta
+from collections.abc import Callable
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Any, Literal, cast
+from threading import Lock
+from typing import Any, Literal, NamedTuple, TypeVar, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import Row, and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Query, Session, joinedload, selectinload
 from sqlalchemy.sql.functions import coalesce
 
@@ -34,11 +37,14 @@ from app.db.models import (
     NodeWeightSnapshot,
     NotificationReminder,
     PanelDeliveryReceipt,
+    PilotOperation,
     Proxy,
     ProxyHost,
     ProxyInbound,
     ProxyTypes,
     System,
+    TorrentIdentity,
+    TorrentRestriction,
     User,
     UserDevice,
     UserNodePin,
@@ -50,7 +56,15 @@ from app.db.models import (
 )
 from app.models.admin import AdminCreate, AdminModify, AdminPartialModify
 from app.models.bot import apply_bot_settings_fallback
-from app.models.node import NodeCreate, NodeModify, NodeRole, NodeStatus, NodeUsageResponse
+from app.models.node import (
+    NodeCreate,
+    NodeDeletionPendingError,
+    NodeModify,
+    NodeNotFoundError,
+    NodeRole,
+    NodeStatus,
+    NodeUsageResponse,
+)
 from app.models.proxy import ProxyHost as ProxyHostModify
 from app.models.settings import PANEL_SETTING_KEYS
 from app.models.user import (
@@ -65,6 +79,9 @@ from app.models.user import (
     UserUsageResponse,
 )
 from app.models.user_template import UserTemplateCreate, UserTemplateModify
+from app.services.managed_host_routes import bind_route
+from app.services.route_node_changes import check_cascade_transports, check_node_edit, release_disabled_routes
+from app.services.route_node_changes import get_removable_routes as get_removable_routes
 from app.subscription.device_ua import unknown_user_agents_match as _unknown_user_agents_match
 from app.utils.helpers import calculate_expiration_days, calculate_usage_percent
 from app.utils.jwt import create_subscription_token
@@ -82,8 +99,34 @@ from config import (
     USERS_AUTODELETE_DAYS,
 )
 
+_BOT_CREATION_LOCK = Lock()
 
-def add_default_host(db: Session, inbound: ProxyInbound):
+
+@contextmanager
+def _lock_bot_creation(db: Session):
+    """Serialize the 0→1→2 transition that materializes host bindings."""
+    if db.bind is not None and db.bind.dialect.name == "mysql":
+        # A transaction-owned singleton row serializes even an empty bots table.
+        # It uses the request's existing connection; commit/rollback releases it.
+        # Both callers commit once, after host binding + identity + settings.
+        db.execute(
+            text(
+                "INSERT INTO global_settings (`key`, data, created_at, updated_at) "
+                "VALUES ('_bot_creation_lock', '{}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) "
+                "ON DUPLICATE KEY UPDATE `key` = `key`"
+            )
+        )
+        db.query(GlobalSetting).filter(GlobalSetting.key == "_bot_creation_lock").with_for_update().one()
+        # Locking reads see the latest committed identities even if auth
+        # established an older REPEATABLE READ snapshot before this lock.
+        yield db.query(Bot).populate_existing().with_for_update().all()
+        return
+
+    with _BOT_CREATION_LOCK:
+        yield db.query(Bot).populate_existing().all()
+
+
+def add_default_host(db: Session, inbound: ProxyInbound, *, commit: bool = True):
     """
     Adds a default host to a proxy inbound.
 
@@ -93,10 +136,13 @@ def add_default_host(db: Session, inbound: ProxyInbound):
     """
     host = ProxyHost(remark="🚀 Marz ({USERNAME}) [{PROTOCOL} - {TRANSPORT}]", address="{SERVER_IP}", inbound=inbound)
     db.add(host)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
 
-def get_or_create_inbound(db: Session, inbound_tag: str) -> ProxyInbound:
+def get_or_create_inbound(db: Session, inbound_tag: str, *, commit: bool = True) -> ProxyInbound:
     """
     Retrieves or creates a proxy inbound based on the given tag.
 
@@ -111,8 +157,11 @@ def get_or_create_inbound(db: Session, inbound_tag: str) -> ProxyInbound:
     if not inbound:
         inbound = ProxyInbound(tag=inbound_tag)
         db.add(inbound)
-        db.commit()
-        add_default_host(db, inbound)
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+        add_default_host(db, inbound, commit=commit)
         db.refresh(inbound)
     return inbound
 
@@ -132,7 +181,12 @@ def get_hosts(db: Session, inbound_tag: str) -> list[ProxyHost]:
     return (
         db.query(ProxyHost)
         .filter(ProxyHost.inbound_tag == inbound_tag)
-        .options(selectinload(ProxyHost.nodes), selectinload(ProxyHost.balancer_nodes), selectinload(ProxyHost.bots))
+        .options(
+            joinedload(ProxyHost.managed_route),
+            selectinload(ProxyHost.nodes),
+            selectinload(ProxyHost.balancer_nodes),
+            selectinload(ProxyHost.bots),
+        )
         .order_by(ProxyHost.order, ProxyHost.id)
         .all()
     )
@@ -140,7 +194,7 @@ def get_hosts(db: Session, inbound_tag: str) -> list[ProxyHost]:
 
 def _max_host_order(db: Session, exclude_inbound_tag: str | None = None) -> int:
     """Max hosts.order across the table (optionally excluding one inbound)."""
-    query = db.query(func.max(ProxyHost.order))
+    query: Query[Row[int | None]] = db.query(func.max(ProxyHost.order))
     if exclude_inbound_tag is not None:
         query = query.filter(ProxyHost.inbound_tag != exclude_inbound_tag)
     value = query.scalar()
@@ -253,14 +307,19 @@ def _prepare_host_injection(
 
     new_ids = referenced_ids(result["host_injection"]) - referenced_ids(target.host_injection if target else None)
     if new_ids:
-        found = (
-            source_ids
-            if source_ids is not None
-            else {id_ for (id_,) in db.query(ProxyHost.id).filter(ProxyHost.id.in_(new_ids)).all()}
-        )
+        host_ids: Query[Row[int]] = db.query(ProxyHost.id).filter(ProxyHost.id.in_(new_ids))
+        found = source_ids if source_ids is not None else {id_ for (id_,) in host_ids.all()}
         if new_ids - found:
             raise ValueError("host_injection: unknown source host IDs")
     return result
+
+
+def _uses_only_injected_hosts(db: Session, config_id: int | None, override: dict | None) -> bool:
+    from app.services.xray_templates import build_template_lookup, get_active_bodies_for_edit
+    from app.xray.host_injection import uses_only_injected_hosts
+
+    lookup = build_template_lookup(get_active_bodies_for_edit(db))
+    return uses_only_injected_hosts(override, lookup(config_id))
 
 
 def _prepare_host_balancing(
@@ -281,9 +340,24 @@ def _prepare_host_balancing(
     old_ids = (
         set(target.balancer_node_ids) if target is not None and target.balancer_nodes_source == "selected" else set()
     )
+    composition = _prepare_host_injection(db, host, target, source_ids=source_ids)
     if source == "selected":
-        if not nodes and (target is None or target.balancer_nodes_source != "selected" or target.balancer_node_ids):
-            raise ValueError("balancer_node_ids: select at least one entry node")
+        if not nodes:
+            requires_entry = target is None or target.balancer_nodes_source != "selected" or bool(old_ids)
+            if (
+                target is not None
+                and not requires_entry
+                and (
+                    target.client_config_id != host.client_config_id
+                    or target.host_injection != composition["host_injection"]
+                )
+            ):
+                previous_config_id = cast(int | None, target.client_config_id)
+                requires_entry = _uses_only_injected_hosts(db, previous_config_id, target.host_injection)
+            if requires_entry and not _uses_only_injected_hosts(
+                db, host.client_config_id, composition["host_injection"]
+            ):
+                raise ValueError("balancer_node_ids: select at least one entry node")
         if any(node.status == NodeStatus.disabled and node.id not in old_ids for node in nodes):
             raise ValueError("balancer_node_ids: disabled entry nodes cannot be added")
     balancing = host.balancing.model_dump(mode="json") if host.balancing is not None else None
@@ -293,7 +367,7 @@ def _prepare_host_balancing(
         "balancing": balancing,
         "balancer_nodes_source": source,
         "balancer_nodes": nodes,
-        **_prepare_host_injection(db, host, target, source_ids=source_ids),
+        **composition,
     }
 
 
@@ -309,35 +383,37 @@ def add_host(db: Session, inbound_tag: str, host: ProxyHostModify) -> list[Proxy
     Returns:
         List[ProxyHost]: Updated list of hosts for the inbound.
     """
-    balancing_fields = _prepare_host_balancing(db, host)
+    balancing_fields = {} if host.is_placeholder else _prepare_host_balancing(db, host)
     inbound = get_or_create_inbound(db, inbound_tag)
     bots = _get_bots_by_usernames(db, host.bot_usernames)
-    nodes = _get_nodes_by_ids(db, host.node_ids)
+    nodes = [] if host.is_placeholder else _get_nodes_by_ids(db, host.node_ids)
     order = host.order if host.order is not None else _max_host_order(db) + 1
-    inbound.hosts.append(
-        ProxyHost(
-            remark=host.remark,
-            address=host.address,
-            port=host.port,
-            path=host.path,
-            sni=host.sni,
-            host=host.host,
-            inbound=inbound,
-            security=host.security,
-            alpn=host.alpn,
-            fingerprint=host.fingerprint,
-            xhttp_extra=host.xhttp_extra,
-            order=order,
-            client_config_id=host.client_config_id,
-            # NPVPN-2072: сужение адресов настраивается на хосте.
-            address_subset_enabled=host.address_subset_enabled,
-            address_subset_size=host.address_subset_size,
-            address_rotation_days=host.address_rotation_days,
-            bots=bots,
-            nodes=nodes,
-            **balancing_fields,
-        )
+    target = ProxyHost(
+        remark=host.remark,
+        address="" if host.is_placeholder else host.address,
+        is_placeholder=host.is_placeholder,
+        port=host.port,
+        path=host.path,
+        sni=host.sni,
+        host=host.host,
+        inbound=inbound,
+        security=host.security,
+        alpn=host.alpn,
+        fingerprint=host.fingerprint,
+        xhttp_extra=host.xhttp_extra,
+        order=order,
+        client_config_id=host.client_config_id,
+        # NPVPN-2072: сужение адресов настраивается на хосте.
+        address_subset_enabled=host.address_subset_enabled,
+        address_subset_size=host.address_subset_size,
+        address_rotation_days=host.address_rotation_days,
+        bots=bots,
+        nodes=nodes,
+        **balancing_fields,
     )
+    with db.no_autoflush:
+        bind_route(db, target, host, inbound_tag)
+    db.add(target)
     db.commit()
     db.refresh(inbound)
     return get_hosts(db, inbound_tag)
@@ -386,16 +462,25 @@ def update_hosts(
 
     incoming_id_set = set(incoming_ids)
     if source_ids is None:
-        source_ids = {id_ for (id_,) in db.query(ProxyHost.id).all()} - (set(existing) - incoming_id_set)
-    balancing_fields = [
-        _prepare_host_balancing(db, host, existing.get(host.id), source_ids=source_ids) for host in modified_hosts
+        host_ids: Query[Row[int]] = db.query(ProxyHost.id)
+        source_ids = {id_ for (id_,) in host_ids.all()} - (set(existing) - incoming_id_set)
+    placeholder_flags = [
+        host.is_placeholder
+        if host.id is None or "is_placeholder" in host.model_fields_set
+        else bool(existing[host.id].is_placeholder)
+        for host in modified_hosts
     ]
-    for host, order, balance in zip(modified_hosts, orders, balancing_fields):
+    balancing_fields = [
+        {} if is_placeholder else _prepare_host_balancing(db, host, existing.get(host.id), source_ids=source_ids)
+        for host, is_placeholder in zip(modified_hosts, placeholder_flags)
+    ]
+    for host, order, balance, is_placeholder in zip(modified_hosts, orders, balancing_fields, placeholder_flags):
         target = existing[host.id] if host.id is not None else ProxyHost(inbound=inbound)
         for key, value in balance.items():
             setattr(target, key, value)
         target.remark = host.remark
-        target.address = host.address
+        target.is_placeholder = is_placeholder
+        target.address = "" if is_placeholder else host.address
         target.port = host.port
         target.path = host.path
         target.sni = host.sni
@@ -420,19 +505,49 @@ def update_hosts(
                 setattr(target, _not_null_flag, _value)
         target.xhttp_extra = host.xhttp_extra
         target.order = order
-        target.client_config_id = host.client_config_id
+        target.client_config_id = None if is_placeholder else host.client_config_id
         target.address_subset_enabled = host.address_subset_enabled
         target.address_subset_size = host.address_subset_size
         target.address_rotation_days = host.address_rotation_days
         target.bots = _get_bots_by_usernames(db, host.bot_usernames)
-        _apply_rental_marks(db, target, host.rented_bot_usernames)
-        target.nodes = _get_nodes_by_ids(db, host.node_ids)
+        _apply_rental_marks(db, target, [] if is_placeholder else host.rented_bot_usernames)
+        target.nodes = [] if is_placeholder else _get_nodes_by_ids(db, host.node_ids)
+        if is_placeholder:
+            target.host_injection = None
+            target.balancing = None
+            target.balancer_nodes = []
+            target.balancer_nodes_source = "host"
+            target.is_hidden = False
+        bind_route(db, target, host, inbound_tag)
         if host.id is None:
             db.add(target)
 
-    for host_id, host in existing.items():
-        if host_id not in incoming_id_set:
-            db.delete(host)
+    removed = sorted(set(existing) - incoming_id_set)
+    if removed:
+        # Serialize deletion with the FK insert. Do not cascade away outstanding Xray work.
+        db.query(ProxyHost.id).filter(ProxyHost.id.in_(removed)).order_by(ProxyHost.id).with_for_update().all()
+        pending = (
+            db.query(TorrentRestriction.host_id, TorrentRestriction.reason, TorrentRestriction.blocked_until)
+            .filter(TorrentRestriction.host_id.in_(removed), TorrentRestriction.state != "released")
+            .order_by(TorrentRestriction.host_id)
+            .with_for_update()
+            .all()
+        )
+        if pending:
+            host_id = pending[0].host_id
+            message = f"Нельзя удалить локацию «{existing[host_id].remark}» (№{host_id})."
+            now = datetime.now(UTC).replace(tzinfo=None)
+            reasons = {row.reason for row in pending if row.host_id == host_id and row.blocked_until > now}
+            if reasons:
+                labels = {"TORRENT": "торренты", "BOTNET": "ботнет-трафик"}
+                cause = " и ".join(labels.get(reason, reason) for reason in sorted(reasons))
+                raise ValueError(
+                    f"{message} У пользователей действуют ограничения за {cause}. "
+                    "Снимите ограничения в журнале настроек панели и дождитесь восстановления доступа."
+                )
+            raise ValueError(f"{message} Ограничения уже сняты. Дождитесь восстановления доступа на нодах.")
+        for host_id in removed:
+            db.delete(existing[host_id])
 
     if commit:
         db.commit()
@@ -572,6 +687,41 @@ def get_bots(db: Session) -> list[Bot]:
     return db.query(Bot).order_by(Bot.username.asc()).all()
 
 
+def count_bots(db: Session) -> int:
+    return int(db.query(func.count(Bot.id)).scalar() or 0)
+
+
+def count_host_access_bots(db: Session) -> int:
+    """A sole external bot never inherits implicit access to every host."""
+    bots: list[Any] = db.query(Bot.id, Bot.external_bot).limit(2).all()
+    return 2 if len(bots) == 1 and bots[0].external_bot else len(bots)
+
+
+def bind_all_hosts_to_only_bot(db: Session, *, existing_bots: list[Bot] | None = None) -> None:
+    """Записать неявный доступ единственного бота, прежде чем появится второй.
+
+    Пока бот один, предикат и так отдаёт ему все хосты. Без этих строк
+    пустая привязка после появления второго бота станет «никому».
+    rented_at не заполняется и уже стоящие отметки не сдвигаются.
+    """
+    bots = existing_bots if existing_bots is not None else db.query(Bot).all()
+    if len(bots) != 1 or bots[0].external_bot:
+        return
+    only = bots[0]
+    linked_ids: Query[Row[int]] = db.query(host_bot_association.c.host_id).filter(
+        host_bot_association.c.bot_id == only.id
+    )
+    linked = {host_id for (host_id,) in linked_ids}
+    host_ids: Query[Row[int]] = db.query(ProxyHost.id)
+    missing = [host_id for (host_id,) in host_ids.all() if host_id not in linked]
+    if not missing:
+        return
+    db.execute(
+        host_bot_association.insert(),
+        [{"host_id": host_id, "bot_id": only.id, "rented_at": None} for host_id in missing],
+    )
+
+
 def _normalize_web_url(value: str | None) -> str:
     domain = str(value or "").strip().replace("https://", "").replace("http://", "").strip("/")
     if not domain:
@@ -602,18 +752,31 @@ def create_bot(
     normalized = _normalize_bot_username(username)
     if not normalized:
         raise ValueError("Bot username is required")
-    if get_bot(db, normalized):
-        raise ValueError(f'Bot "{normalized}" already exists')
+    with _lock_bot_creation(db) as existing_bots:
+        # Let the database apply the column collation here.  A Python string
+        # comparison would miss e.g. a case-insensitive unique index and turn
+        # its IntegrityError at flush into a 500.
+        if db.query(Bot).filter(Bot.username == normalized).with_for_update().first() is not None:
+            raise ValueError(f'Bot "{normalized}" already exists')
 
-    bot = Bot(
-        username=normalized,
-        title=title or None,
-        source_bot_id=source_bot_id,
-        admin_sync_enabled=admin_sync_enabled,
-    )
-    db.add(bot)
-    db.commit()
-    db.refresh(bot)
+        is_first_bot = not existing_bots
+        bind_all_hosts_to_only_bot(db, existing_bots=existing_bots)
+        bot = Bot(
+            username=normalized,
+            title=title or None,
+            source_bot_id=source_bot_id,
+            admin_sync_enabled=admin_sync_enabled,
+        )
+        db.add(bot)
+        db.flush()
+        if is_first_bot:
+            # До первого сервиса пользователи не имеют привязки. Назначаем их
+            # одновременно с его созданием, чтобы подписки продолжили получать
+            # те же хосты после перехода панели из solo-режима.
+            db.query(User).update({User.bot_id: bot.id}, synchronize_session=False)
+        db.commit()
+        db.refresh(bot)
+
     _set_bot_web_url(db, bot, web_url)
     db.refresh(bot)
     return bot
@@ -845,7 +1008,20 @@ def get_users_count(db: Session, status: UserStatus = None, admin: Admin = None)
     return query.count()
 
 
-def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
+def _registration_created_at(value: datetime) -> datetime:
+    """Привести дату регистрации к naive UTC и не сохранять время позже выпуска токена.
+
+    Колонка users.created_at без часового пояса. Смещение вроде +03:00 иначе
+    записывается как есть, и проверка ссылки считает запись новее токена.
+    """
+    if value.tzinfo is not None and value.utcoffset() is not None:
+        value = value.astimezone(UTC).replace(tzinfo=None)
+    if value > datetime.now(UTC).replace(tzinfo=None):
+        raise ValueError("created_at is in the future")
+    return value
+
+
+def create_user(db: Session, user: UserCreate, admin: Admin = None, *, commit: bool = True) -> User:
     """
     Creates a new user with provided details.
 
@@ -860,7 +1036,9 @@ def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
     excluded_inbounds_tags = user.excluded_inbounds
     proxies = []
     for proxy_type, settings in user.proxies.items():
-        excluded_inbounds = [get_or_create_inbound(db, tag) for tag in excluded_inbounds_tags[proxy_type]]
+        excluded_inbounds = [
+            get_or_create_inbound(db, tag, commit=commit) for tag in excluded_inbounds_tags[proxy_type]
+        ]
         proxies.append(
             Proxy(type=proxy_type.value, settings=settings.dict(no_obj=True), excluded_inbounds=excluded_inbounds)
         )
@@ -869,6 +1047,9 @@ def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
     if user.bot_username and not bot:
         raise ValueError(f'Bot "{user.bot_username}" not found')
 
+    created_at_kwargs: dict[str, datetime] = {}
+    if user.created_at is not None:
+        created_at_kwargs["created_at"] = _registration_created_at(user.created_at)
     dbuser = User(
         username=user.username,
         proxies=proxies,
@@ -894,13 +1075,28 @@ def create_user(db: Session, user: UserCreate, admin: Admin = None) -> User:
         )
         if user.next_plan
         else None,
+        **created_at_kwargs,
     )
     # Ensure stable subscription token exists from day one
     dbuser.subscription_token = create_subscription_token(user.username)
     db.add(dbuser)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(dbuser)
     return dbuser
+
+
+def _clear_sqlite_torrent_access(db: Session, users: list[User]) -> None:
+    # SQLite deployments may run without ON DELETE CASCADE and reuse deleted IDs.
+    if db.get_bind().dialect.name != "sqlite":
+        return
+    ids = [user.id for user in users]
+    for start in range(0, len(ids), 500):
+        batch = ids[start : start + 500]
+        db.query(TorrentRestriction).filter(TorrentRestriction.user_id.in_(batch)).delete()
+        db.query(TorrentIdentity).filter(TorrentIdentity.user_id.in_(batch)).delete()
 
 
 def remove_user(db: Session, dbuser: User) -> User:
@@ -914,6 +1110,7 @@ def remove_user(db: Session, dbuser: User) -> User:
     Returns:
         User: The removed user object.
     """
+    _clear_sqlite_torrent_access(db, [dbuser])
     db.delete(dbuser)
     db.commit()
     return dbuser
@@ -927,6 +1124,7 @@ def remove_users(db: Session, dbusers: list[User]):
         db (Session): Database session.
         dbusers (List[User]): List of user objects to be removed.
     """
+    _clear_sqlite_torrent_access(db, dbusers)
     for dbuser in dbusers:
         db.delete(dbuser)
     db.commit()
@@ -953,7 +1151,9 @@ def _user_has_bs_access(db: Session, dbuser: User) -> bool:
     return not bs_tags.isdisjoint(enabled_tags)
 
 
-def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
+def update_user(
+    db: Session, dbuser: User, modify: UserModify, *, commit: bool = True, revoked_subscription: bool = False
+) -> User:
     """
     Updates a user with new details.
 
@@ -976,18 +1176,25 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
     status_before = dbuser.status
     bs_access_before = _user_has_bs_access(db, dbuser) if modify.inbounds else False
 
+    # A reset also reconciles old accounts when there are no configured proxies left.
+    proxy_changed = revoked_subscription
     added_proxies: dict[ProxyTypes, Proxy] = {}
     if modify.proxies:
         for proxy_type, settings in modify.proxies.items():
             dbproxy = db.query(Proxy).where(Proxy.user == dbuser, Proxy.type == proxy_type).first()
+            new_settings = settings.dict(no_obj=True)
             if dbproxy:
-                dbproxy.settings = settings.dict(no_obj=True)
+                if dbproxy.settings != new_settings:
+                    dbproxy.settings = new_settings
+                    proxy_changed = True
             else:
-                new_proxy = Proxy(type=proxy_type, settings=settings.dict(no_obj=True))
+                proxy_changed = True
+                new_proxy = Proxy(type=proxy_type, settings=new_settings)
                 dbuser.proxies.append(new_proxy)
                 added_proxies.update({proxy_type: new_proxy})
         for proxy in dbuser.proxies:
             if proxy.type not in modify.proxies:
+                proxy_changed = True
                 db.delete(proxy)
     if modify.inbounds:
         for proxy_type, tags in modify.excluded_inbounds.items():
@@ -995,7 +1202,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
                 Proxy.user == dbuser, Proxy.type == proxy_type
             ).first() or added_proxies.get(proxy_type)
             if dbproxy:
-                dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag) for tag in tags]
+                dbproxy.excluded_inbounds = [get_or_create_inbound(db, tag, commit=False) for tag in tags]
 
     if modify.status is not None:
         dbuser.status = modify.status
@@ -1013,7 +1220,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
                     ):
                         reminder = get_notification_reminder(db, dbuser.id, ReminderType.data_usage, threshold=percent)
                         if reminder:
-                            delete_notification_reminder(db, reminder)
+                            delete_notification_reminder(db, reminder, commit=False)
 
             else:
                 dbuser.status = UserStatus.limited
@@ -1040,7 +1247,7 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
                             db, dbuser.id, ReminderType.expiration_date, threshold=days_left
                         )
                         if reminder:
-                            delete_notification_reminder(db, reminder)
+                            delete_notification_reminder(db, reminder, commit=False)
             else:
                 dbuser.status = UserStatus.expired
 
@@ -1110,7 +1317,21 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
 
     dbuser.edit_at = datetime.utcnow()
 
-    db.commit()
+    if proxy_changed or not commit:
+        db.flush()
+    if proxy_changed:
+        from app.services.bot_access_delivery import record_user_access
+
+        record_user_access(db, dbuser)
+
+    if commit:
+        try:
+            db.commit()
+        finally:
+            if proxy_changed:
+                from app.services.bot_access_delivery import schedule_ready_nodes
+
+                schedule_ready_nodes()
     db.refresh(dbuser)
     return dbuser
 
@@ -1122,50 +1343,44 @@ def get_user_devices(db: Session, dbuser: User) -> list[UserDevice]:
 UNKNOWN_DEVICE_HWID = "Неизвестное устройство"
 
 
+def _registered_devices(db: Session, dbuser: User) -> Query[UserDevice]:
+    return db.query(UserDevice).filter(
+        UserDevice.user_id == dbuser.id,
+        UserDevice.status.in_(("active", "limited")),
+    )
+
+
+def get_user_registered_devices(db: Session, dbuser: User) -> list[UserDevice]:
+    return _registered_devices(db, dbuser).order_by(UserDevice.last_seen.desc()).all()
+
+
 def get_user_active_devices(db: Session, dbuser: User) -> list[UserDevice]:
-    return (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.user_id == dbuser.id,
-            UserDevice.status == "active",
-        )
-        .order_by(UserDevice.last_seen.desc())
-        .all()
-    )
+    """Совместимость с рендером и Control API форка: только активные устройства."""
+    return _active_devices(db, dbuser).order_by(UserDevice.last_seen.desc()).all()
 
 
-def get_user_active_devices_by_first_seen(db: Session, dbuser: User) -> list[UserDevice]:
-    return (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.user_id == dbuser.id,
-            UserDevice.status == "active",
-        )
-        .order_by(UserDevice.first_seen.asc(), UserDevice.id.asc())
-        .all()
-    )
+def _active_devices(db: Session, dbuser: User) -> Query[UserDevice]:
+    return db.query(UserDevice).filter(UserDevice.user_id == dbuser.id, UserDevice.status == "active")
 
 
-def is_device_within_limit(db: Session, dbuser: User, dbdevice: UserDevice | None) -> bool:
-    """True if the device is among the first N active by first_seen (then id)."""
+def is_device_within_limit(db: Session, dbuser: User, dbdevice: UserDevice | None, *, lock: bool = False) -> bool:
+    """Only active devices hold slots. A returning device can take a vacancy, never an incumbent's slot."""
     limit = dbuser.device_limit
     if not limit:
         return True
     if dbdevice is None:
         return False
-    for index, device in enumerate(get_user_active_devices_by_first_seen(db, dbuser)):
-        if device.id == dbdevice.id:
-            return index < int(limit)
-    return False
-
-
-def _hard_mode_blocks_new_device(db: Session, dbuser: User, *, hard_mode: bool) -> bool:
-    if not hard_mode:
-        return False
-    limit = dbuser.device_limit
-    if not limit:
-        return False
-    return count_user_devices(db, dbuser) >= int(limit)
+    occupied = (
+        _active_devices(db, dbuser)
+        .with_entities(UserDevice.id)
+        .order_by(func.coalesce(UserDevice.linked_at, UserDevice.first_seen), UserDevice.id)
+        .limit(max(0, int(limit)))
+    )
+    if lock:
+        # MySQL must read the winner of any previous registration, even in REPEATABLE READ.
+        occupied = occupied.with_for_update()
+    slots = occupied.all()
+    return len(slots) < int(limit) or any(device_id == dbdevice.id for (device_id,) in slots)
 
 
 def get_user_device(db: Session, dbuser: User, device_id: int) -> UserDevice | None:
@@ -1217,15 +1432,12 @@ def ensure_user_device_vless_uuid(
 
 
 def count_user_devices(db: Session, dbuser: User) -> int:
-    return (
-        db.query(func.count(UserDevice.id))
-        .filter(
-            UserDevice.user_id == dbuser.id,
-            or_(UserDevice.status.is_(None), UserDevice.status != "revoked"),
-        )
-        .scalar()
-        or 0
-    )
+    """Number of visible bindings, including devices receiving a limit stub."""
+    return _registered_devices(db, dbuser).count()
+
+
+def count_active_devices(db: Session, dbuser: User) -> int:
+    return _active_devices(db, dbuser).count()
 
 
 def is_device_limit_reached(db: Session, dbuser: User) -> bool:
@@ -1233,32 +1445,125 @@ def is_device_limit_reached(db: Session, dbuser: User) -> bool:
     limit = dbuser.device_limit
     if not limit:
         return False
-    return count_user_devices(db, dbuser) >= int(limit)
+    return count_active_devices(db, dbuser) >= int(limit)
 
 
 def is_device_limit_exceeded(db: Session, dbuser: User) -> bool:
-    """True when active devices strictly exceed the limit (e.g. 11/10, not 10/10)."""
+    """True when registered devices strictly exceed the limit (e.g. 11/10, not 10/10)."""
     limit = dbuser.device_limit
     if not limit:
         return False
     return count_user_devices(db, dbuser) > int(limit)
 
 
-def create_user_device(db: Session, dbuser: User, device: UserDeviceCreate) -> UserDevice:
-    dbdevice = UserDevice(
-        user_id=dbuser.id,
-        hwid=device.hwid,
-        device_os=device.device_os,
-        ver_os=device.ver_os,
-        device_model=device.device_model,
-        user_agent=device.user_agent,
-        status="active",
+class UserDeviceAlreadyExistsError(Exception):
+    pass
+
+
+class UserDeviceLimitReachedError(Exception):
+    pass
+
+
+def _is_device_hwid_conflict(error: IntegrityError) -> bool:
+    original = error.orig
+    if original is not None and len(original.args) >= 2 and original.args[0] == 1062:  # MySQL ER_DUP_ENTRY
+        key = str(original.args[1]).rsplit(" for key ", 1)[-1].strip("'\x60").rsplit(".", 1)[-1]
+        return key == "uq_user_devices_user_id_hwid"
+    return str(original) == "UNIQUE constraint failed: user_devices.user_id, user_devices.hwid"
+
+
+def _lock_device_owner(db: Session, dbuser: User) -> None:
+    # Locking reads bypass an earlier REPEATABLE READ snapshot from authentication.
+    db.query(User).filter(User.id == dbuser.id).populate_existing().with_for_update().one()
+
+
+class SubscriptionChanged(Exception):
+    """The subscription was reset between validating its link and locking the owner."""
+
+
+class _LinkGeneration(NamedTuple):
+    revoked_at: datetime | None
+    token: str | None
+
+    @classmethod
+    def capture(cls, user: User) -> "_LinkGeneration":
+        return cls(cast(datetime | None, user.sub_revoked_at), cast(str | None, user.subscription_token))
+
+    def lock_and_check(self, db: Session, user: User) -> None:
+        _lock_device_owner(db, user)
+        self.check(db, user)
+
+    def check(self, db: Session, user: User) -> None:
+        current = self.capture(user)
+        # A first token backfill without a reset does not invalidate legacy links.
+        if current.revoked_at is not None and current != self:
+            db.rollback()
+            raise SubscriptionChanged
+
+
+def _locked_device_by_hwid(db: Session, dbuser: User, hwid: str) -> UserDevice | None:
+    return (
+        db.query(UserDevice)
+        .filter(UserDevice.user_id == dbuser.id, UserDevice.hwid == hwid)
+        .populate_existing()
+        .with_for_update()
+        .first()
     )
-    db.add(dbdevice)
+
+
+_DeviceResult = TypeVar("_DeviceResult")
+
+
+def _run_device_transaction(db: Session, operation: Callable[[], _DeviceResult]) -> _DeviceResult:
+    for attempt in range(3):
+        try:
+            return operation()
+        except OperationalError as error:
+            if not error.orig.args or error.orig.args[0] != 1213:
+                raise
+            db.rollback()
+            if attempt == 2:
+                raise
+    raise AssertionError("unreachable")
+
+
+def create_user_device(db: Session, dbuser: User, device: UserDeviceCreate, *, hard_mode: bool = False) -> UserDevice:
+    return _run_device_transaction(db, lambda: _create_user_device(db, dbuser, device, hard_mode=hard_mode))
+
+
+def _create_user_device(db: Session, dbuser: User, device: UserDeviceCreate, *, hard_mode: bool) -> UserDevice:
+    _lock_device_owner(db, dbuser)
+    dbdevice = _locked_device_by_hwid(db, dbuser, device.hwid)
+    if dbdevice is not None and dbdevice.status not in ("revoked", "unlinked"):
+        raise UserDeviceAlreadyExistsError
+    must_have_slot = hard_mode or (dbdevice is not None and dbdevice.status == "unlinked")
+    if must_have_slot and dbuser.device_limit:
+        occupied = _active_devices(db, dbuser).with_entities(UserDevice.id).with_for_update().all()
+        if len(occupied) >= int(dbuser.device_limit):
+            raise UserDeviceLimitReachedError
+
+    metadata = device.model_dump(exclude={"hwid", "status"}, exclude_none=True)
+    if dbdevice is None:
+        dbdevice = UserDevice(
+            user_id=dbuser.id, hwid=device.hwid, status="active", linked_at=datetime.utcnow(), **metadata
+        )
+        db.add(dbdevice)
+    else:
+        reactivated = (
+            db.query(UserDevice)
+            .filter(UserDevice.id == dbdevice.id, UserDevice.status.in_(("unlinked", "revoked")))
+            .update({**metadata, "status": "active", "linked_at": datetime.utcnow()}, synchronize_session=False)
+        )
+        if not reactivated:
+            db.rollback()
+            raise UserDeviceAlreadyExistsError
+
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as error:
         db.rollback()
+        if _is_device_hwid_conflict(error):
+            raise UserDeviceAlreadyExistsError from error
         raise
     db.refresh(dbdevice)
     return dbdevice
@@ -1280,17 +1585,23 @@ def update_user_device(db: Session, dbdevice: UserDevice, device: UserDeviceUpda
     return dbdevice
 
 
-def delete_user_device(db: Session, dbdevice: UserDevice) -> None:
-    db.delete(dbdevice)
-    db.commit()
-
-
-def revoke_user_device(db: Session, dbdevice: UserDevice) -> UserDevice:
+def revoke_user_device(db: Session, dbdevice: UserDevice) -> None:
+    """Старый внутренний API форка: окончательный отзыв устройства."""
     dbdevice.status = "revoked"
     dbdevice.last_seen = datetime.utcnow()
+    db.add(dbdevice)
     db.commit()
-    db.refresh(dbdevice)
-    return dbdevice
+
+
+def unlink_user_device(db: Session, dbdevice: UserDevice, *, subscription_owner: User | None = None) -> None:
+    if subscription_owner is not None:
+        _LinkGeneration.capture(subscription_owner).lock_and_check(db, subscription_owner)
+    (
+        db.query(UserDevice)
+        .filter(UserDevice.id == dbdevice.id, UserDevice.status.in_(("active", "limited")))
+        .update({"status": "unlinked", "last_seen": datetime.utcnow()}, synchronize_session=False)
+    )
+    db.commit()
 
 
 def _update_device_metadata(
@@ -1300,14 +1611,14 @@ def _update_device_metadata(
     device_model: str | None,
     user_agent: str | None,
     client_ip: str | None,
+    *,
+    replace_client: bool,
 ) -> None:
-    dbdevice.device_os = device_os or dbdevice.device_os
-    dbdevice.ver_os = ver_os or dbdevice.ver_os
-    dbdevice.device_model = device_model or dbdevice.device_model
+    dbdevice.device_os = device_os if replace_client else device_os or dbdevice.device_os
+    dbdevice.ver_os = ver_os if replace_client else ver_os or dbdevice.ver_os
+    dbdevice.device_model = device_model if replace_client else device_model or dbdevice.device_model
     dbdevice.user_agent = user_agent or dbdevice.user_agent
-    dbdevice.last_ip = client_ip or dbdevice.last_ip
-    if dbdevice.status == "revoked":
-        dbdevice.status = "active"
+    dbdevice.last_ip = client_ip if replace_client else client_ip or dbdevice.last_ip
     dbdevice.last_seen = datetime.utcnow()
 
 
@@ -1323,60 +1634,163 @@ def register_user_device(
     hard_mode: bool = False,
     client_ip: str | None = None,
 ) -> tuple[bool, bool]:
-    if not hwid:
-        dbdevice = get_user_device_by_hwid(db, dbuser, UNKNOWN_DEVICE_HWID)
-        if dbdevice:
-            if _unknown_user_agents_match(cast(str | None, dbdevice.user_agent), user_agent):
-                _update_device_metadata(dbdevice, device_os, ver_os, device_model, user_agent, client_ip)
-                db.commit()
-                return True, False
-            return False, True
-        if _hard_mode_blocks_new_device(db, dbuser, hard_mode=hard_mode):
-            return False, False
+    """Return whether registration succeeded and whether the client is unsupported."""
+    result = register_subscription_device(
+        db, dbuser, hwid, device_os, ver_os, device_model, user_agent, hard_mode=hard_mode, client_ip=client_ip
+    )
+    return not result.unsupported, result.unsupported
+
+
+class DeviceRegistration(NamedTuple):
+    over_limit: bool = False
+    unsupported: bool = False
+    full_stub: bool = False
+
+
+def register_subscription_device(
+    db: Session,
+    dbuser: User,
+    hwid: str | None,
+    device_os: str | None,
+    ver_os: str | None,
+    device_model: str | None,
+    user_agent: str | None,
+    *,
+    hard_mode: bool,
+    client_ip: str | None = None,
+    read_only_auth: bool = False,
+) -> DeviceRegistration:
+    """Persist the binding and decide how to render this subscription in one transaction.
+
+    Only the subscription handler can release its read-only authentication snapshot.
+    Other callers may have flushed writes that must remain part of registration.
+    """
+    generation = _LinkGeneration.capture(dbuser)
+    refresh_user_id = None
+    if read_only_auth and db.get_bind().dialect.name == "mysql" and not db.in_nested_transaction():
+        refresh_user_id = dbuser.id
+        db.commit()
+    return _run_device_transaction(
+        db,
+        lambda: _register_subscription_device(
+            db,
+            dbuser,
+            hwid,
+            device_os,
+            ver_os,
+            device_model,
+            user_agent,
+            hard_mode=hard_mode,
+            client_ip=client_ip,
+            generation=generation,
+            refresh_user_id=refresh_user_id,
+        ),
+    )
+
+
+def _lock_unchanged_active_device(
+    db: Session, user: User, user_id: int, hwid: str, generation: _LinkGeneration, *, hard_mode: bool
+) -> tuple[UserDevice, bool] | None:
+    """Refresh an incumbent without contending with traffic updates on users."""
+    # Use the saved ID: reading expired user.id would start a REPEATABLE READ
+    # snapshot before the device lock, including on a deadlock retry.
+    device = (
+        db.query(UserDevice)
+        .filter(UserDevice.user_id == user_id, UserDevice.hwid == hwid, UserDevice.status == "active")
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if device is not None:
+        # A link reset also writes this device, so it cannot complete while we
+        # validate the generation and read the slot order without locking users.
+        db.refresh(user)
+        generation.check(db, user)
+        over_limit = not is_device_within_limit(db, user, device)
+        if not (hard_mode and over_limit):
+            return device, over_limit
+
+    # Release the row (or gap) before taking the owner lock for a state change.
+    db.rollback()
+    return None
+
+
+def _register_subscription_device(
+    db: Session,
+    dbuser: User,
+    hwid: str | None,
+    device_os: str | None,
+    ver_os: str | None,
+    device_model: str | None,
+    user_agent: str | None,
+    *,
+    hard_mode: bool,
+    client_ip: str | None,
+    generation: _LinkGeneration,
+    refresh_user_id: int | None,
+) -> DeviceRegistration:
+    lookup_hwid = hwid or UNKNOWN_DEVICE_HWID
+    incumbent = None
+    if refresh_user_id is not None:
+        incumbent = _lock_unchanged_active_device(
+            db, dbuser, refresh_user_id, lookup_hwid, generation, hard_mode=hard_mode
+        )
+    if incumbent is None:
+        generation.lock_and_check(db, dbuser)
+        dbdevice = _locked_device_by_hwid(db, dbuser, lookup_hwid)
+    else:
+        dbdevice, over_limit = incumbent
+    inserted = False
+    if dbdevice is None:
         dbdevice = UserDevice(
             user_id=dbuser.id,
-            hwid=UNKNOWN_DEVICE_HWID,
+            hwid=lookup_hwid,
             device_os=device_os,
             ver_os=ver_os,
             device_model=device_model,
             user_agent=user_agent,
             last_ip=client_ip,
-            status="active",
+            # Until admission this HWID holds no slot. No intermediate state is committed.
+            status="limited",
         )
         db.add(dbdevice)
         try:
-            db.commit()
-        except IntegrityError:
+            # Resolve a possible HWID conflict before assigning the slot.
+            db.flush()
+        except IntegrityError as error:
             db.rollback()
-            return True, False
-        return True, False
+            if not _is_device_hwid_conflict(error):
+                raise
+            generation.lock_and_check(db, dbuser)
+            dbdevice = _locked_device_by_hwid(db, dbuser, lookup_hwid)
+            if dbdevice is None:
+                raise
+        else:
+            inserted = True
 
-    dbdevice = get_user_device_by_hwid(db, dbuser, hwid)
-    if dbdevice:
-        _update_device_metadata(dbdevice, device_os, ver_os, device_model, user_agent, client_ip)
-        db.commit()
-        return True, False
-
-    if _hard_mode_blocks_new_device(db, dbuser, hard_mode=hard_mode):
-        return False, False
-
-    dbdevice = UserDevice(
-        user_id=dbuser.id,
-        hwid=hwid,
-        device_os=device_os,
-        ver_os=ver_os,
-        device_model=device_model,
-        user_agent=user_agent,
-        last_ip=client_ip,
-        status="active",
+    different_client = (
+        not inserted and not hwid and not _unknown_user_agents_match(cast(str | None, dbdevice.user_agent), user_agent)
     )
-    db.add(dbdevice)
-    try:
+    if different_client and (dbdevice.status not in ("unlinked", "revoked") or not (user_agent or "").strip()):
         db.commit()
-    except IntegrityError:
-        db.rollback()
-        return True, False
-    return True, False
+        return DeviceRegistration(unsupported=True)
+
+    if incumbent is None:
+        over_limit = not is_device_within_limit(db, dbuser, dbdevice, lock=True)
+    keep_unlinked = dbdevice.status == "unlinked" and over_limit
+    # An unlinked record retains the previous client until a slot is available.
+    if not inserted and not (different_client and keep_unlinked):
+        _update_device_metadata(
+            dbdevice, device_os, ver_os, device_model, user_agent, client_ip, replace_client=different_client
+        )
+    full_stub = over_limit and (hard_mode or keep_unlinked)
+    if not keep_unlinked:
+        if not full_stub and dbdevice.status != "active":
+            # The time of the first ever request remains part of the device history.
+            dbdevice.linked_at = datetime.utcnow()
+        dbdevice.status = "limited" if full_stub else "active"
+    db.commit()
+    return DeviceRegistration(over_limit=over_limit, full_stub=full_stub)
 
 
 def reset_user_data_usage(db: Session, dbuser: User) -> User:
@@ -1456,17 +1870,22 @@ def reset_user_by_next(db: Session, dbuser: User, commit: bool = True) -> User:
     return dbuser
 
 
-def revoke_user_sub(db: Session, dbuser: User) -> User:
+def revoke_user_sub(db: Session, dbuser: User, *, commit: bool = True) -> User:
     """
     Revokes the subscription of a user and updates proxies settings.
 
     Args:
         db (Session): Database session.
         dbuser (User): The user object whose subscription is to be revoked.
+        commit: If False, the caller owns the transaction and must already hold the user row lock.
 
     Returns:
         User: The updated user object.
     """
+    # The bot-access transaction already locks the owner by bot and username.
+    # Standalone resets must acquire the same owner-before-devices lock order.
+    if commit:
+        _lock_device_owner(db, dbuser)
     dbuser.sub_revoked_at = datetime.utcnow()
     # Clear stored subscription token to force regeneration on next request
     dbuser.subscription_token = None
@@ -1486,11 +1905,7 @@ def revoke_user_sub(db: Session, dbuser: User) -> User:
     modify = UserModify.model_validate(
         {"proxies": {proxy_type: settings.dict(no_obj=True) for proxy_type, settings in user.proxies.items()}}
     )
-    dbuser = update_user(db, dbuser, modify)
-
-    db.commit()
-    db.refresh(dbuser)
-    return dbuser
+    return update_user(db, dbuser, modify, commit=commit, revoked_subscription=True)
 
 
 def update_user_sub(db: Session, dbuser: User, user_agent: str) -> User:
@@ -1516,14 +1931,17 @@ def update_user_sub(db: Session, dbuser: User, user_agent: str) -> User:
     return dbuser
 
 
-def ensure_subscription_token(db: Session, dbuser: User) -> User:
+def ensure_subscription_token(db: Session, dbuser: User, *, commit: bool = True) -> User:
     """
     Ensures the user has a persistent subscription token stored.
     If missing, generates one and persists it.
     """
     if dbuser.subscription_token is None:
         dbuser.subscription_token = create_subscription_token(dbuser.username)
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         db.refresh(dbuser)
     return dbuser
 
@@ -1536,6 +1954,20 @@ def reset_user_bs_usage(db: Session, dbuser: User, reset_at: datetime) -> User:
     db.commit()
     db.refresh(dbuser)
     return dbuser
+
+
+def backfill_validated_subscription_token(db: Session, dbuser: User) -> None:
+    """A legacy request must not overwrite a token issued by a concurrent link reset."""
+    if dbuser.subscription_token is not None:
+        return
+    _LinkGeneration.capture(dbuser).lock_and_check(db, dbuser)
+    ensure_subscription_token(db, dbuser, commit=False)
+    expected = _LinkGeneration.capture(dbuser)
+    db.commit()
+    db.refresh(dbuser)
+    # A reset can also finish between releasing the lock and refreshing the identity map.
+    if _LinkGeneration.capture(dbuser) != expected:
+        raise SubscriptionChanged
 
 
 def reset_all_users_data_usage(db: Session, admin: Admin | None = None):
@@ -2120,7 +2552,9 @@ def get_node_by_id(db: Session, node_id: int) -> Node | None:
     return db.query(Node).filter(Node.id == node_id).first()
 
 
-def get_nodes(db: Session, status: NodeStatus | list | None = None, enabled: bool = None) -> list[Node]:
+def get_nodes(
+    db: Session, status: NodeStatus | list | None = None, enabled: bool = None, *, include_pending: bool = False
+) -> list[Node]:
     """
     Retrieves nodes based on optional status and enabled filters.
 
@@ -2141,7 +2575,10 @@ def get_nodes(db: Session, status: NodeStatus | list | None = None, enabled: boo
             query = query.filter(Node.status == status)
 
     if enabled:
-        query = query.filter(Node.status != NodeStatus.disabled)
+        criterion = Node.status != NodeStatus.disabled
+        if include_pending:
+            criterion = or_(criterion, Node.config_apply_pending.is_(True), Node.deletion_pending.is_(True))
+        query = query.filter(criterion)
 
     return query.all()
 
@@ -2205,13 +2642,14 @@ def get_nodes_usage(
     return list(usages.values()), traffic_source
 
 
-def _sync_cascade_routes(db: Session, dbnode: Node, routes) -> None:
+def _sync_cascade_routes(db: Session, dbnode: Node, routes, *, commit_inbounds: bool = True) -> None:
     """Переписать cascade_routes входной ноды из API-моделей CascadeRouteModel."""
     dbnode.cascade_routes = [
         CascadeRoute(
             exit_node_id=r.exit_node_id,
-            entry_inbound_tag=get_or_create_inbound(db, r.entry_inbound_tag).tag,
-            cascade_inbound_tag=get_or_create_inbound(db, r.cascade_inbound_tag).tag,
+            entry_inbound_tag=get_or_create_inbound(db, r.entry_inbound_tag, commit=commit_inbounds).tag,
+            cascade_inbound_tag=get_or_create_inbound(db, r.cascade_inbound_tag, commit=commit_inbounds).tag,
+            exit_address=r.exit_address,
         )
         for r in routes
     ]
@@ -2235,6 +2673,7 @@ def create_node(db: Session, node: NodeCreate) -> Node:
     Returns:
         Node: The newly created Node object.
     """
+    check_cascade_transports(node.cascade_routes)
     dbnode = Node(name=node.name, address=node.address, port=node.port, api_port=node.api_port, protocol=node.protocol)
 
     if node.inbounds is not None:
@@ -2265,12 +2704,51 @@ def remove_node(db: Session, dbnode: Node) -> Node:
     Returns:
         Node: The removed Node object.
     """
+    db.refresh(dbnode, with_for_update=True)
+    release_disabled_routes(db, dbnode.id)
+    # SQLite may assign this id to the next registration. Archive the original
+    # observations and release its pending slot in the same delete transaction.
+    db.execute(
+        update(PilotOperation)
+        .where(PilotOperation.node_id == dbnode.id, PilotOperation.archived_at.is_(None))
+        .values(archived_at=datetime.utcnow(), pending_node_id=None)
+    )
+    # Retire targets only on final deletion, never when the transport goes offline.
+    restrictions = (
+        db.query(TorrentRestriction)
+        .filter(TorrentRestriction.state != "released")
+        .order_by(TorrentRestriction.user_id, TorrentRestriction.host_id)
+        .populate_existing()
+        .with_for_update()
+    )
+    for row in restrictions:
+        remaining = [pair for pair in row.targets if pair[0] != dbnode.id]
+        if len(remaining) != len(row.targets):
+            row.targets = remaining
+            row.revision += 1
+            row.state = "pending"
     db.delete(dbnode)
     db.commit()
     return dbnode
 
 
-def update_node(db: Session, dbnode: Node, modify: NodeModify) -> Node:
+def prepare_node_apply(dbnode: Node) -> None:
+    if dbnode.deletion_pending:
+        raise NodeDeletionPendingError()
+    was_stopped = dbnode.status == NodeStatus.disabled and not dbnode.config_apply_pending
+    dbnode.config_apply_pending = True
+    if dbnode.config_apply_endpoint is None:
+        dbnode.config_apply_endpoint = {
+            "address": dbnode.address,
+            "port": dbnode.port,
+            "api_port": dbnode.api_port,
+            "protocol": dbnode.protocol.value,
+            "control_session_id": dbnode.control_session_id,
+            "stopped": was_stopped,
+        }
+
+
+def update_node(db: Session, dbnode: Node, modify: NodeModify, *, commit: bool = True) -> Node:
     """
     Updates an existing node with new information.
 
@@ -2282,6 +2760,29 @@ def update_node(db: Session, dbnode: Node, modify: NodeModify) -> Node:
     Returns:
         Node: The updated Node object.
     """
+    # Dependency resolution may have loaded this instance before the previous
+    # APPLY acknowledged it. FOR UPDATE is a current read on MySQL as well.
+    current = db.get(Node, dbnode.id, populate_existing=True, with_for_update=True)
+    if current is None:
+        raise NodeNotFoundError()
+    dbnode = current
+    if modify.cascade_routes is None and (modify.role or dbnode.role) == NodeRole.entry:
+        check_cascade_transports(dbnode.cascade_routes)
+    else:
+        check_cascade_transports(modify.cascade_routes)
+    prepare_node_apply(dbnode)
+    check_node_edit(db, dbnode, modify)
+    if any(
+        getattr(modify, key) is not None and getattr(modify, key) != getattr(dbnode, key)
+        for key in ("address", "port", "api_port", "protocol")
+    ):
+        dbnode.control_session_id = None
+    # All new tag locks are acquired in the same order, including cascade tags.
+    tags = set(modify.inbounds or [])
+    for route in modify.cascade_routes or []:
+        tags.update((route.entry_inbound_tag, route.cascade_inbound_tag))
+    for tag in sorted(tags):
+        get_or_create_inbound(db, tag, commit=False)
     if modify.name is not None:
         dbnode.name = modify.name
 
@@ -2297,18 +2798,20 @@ def update_node(db: Session, dbnode: Node, modify: NodeModify) -> Node:
     if modify.protocol is not None:
         dbnode.protocol = modify.protocol
 
-    if modify.status is NodeStatus.disabled:
-        dbnode.status = modify.status
+    if modify.status is NodeStatus.disabled or (modify.status is None and dbnode.status == NodeStatus.disabled):
+        dbnode.status = NodeStatus.disabled
         dbnode.xray_version = None
         dbnode.message = None
     else:
         dbnode.status = NodeStatus.connecting
+        dbnode.last_status_change = datetime.utcnow()
+        dbnode.message = None
 
     if modify.usage_coefficient:
         dbnode.usage_coefficient = modify.usage_coefficient
 
     if modify.inbounds is not None:
-        dbnode.inbounds = [get_or_create_inbound(db, tag) for tag in modify.inbounds]
+        dbnode.inbounds = [get_or_create_inbound(db, tag, commit=False) for tag in modify.inbounds]
 
     if modify.role is not None:
         _apply_node_role(dbnode, modify.role)
@@ -2320,7 +2823,7 @@ def update_node(db: Session, dbnode: Node, modify: NodeModify) -> Node:
         dbnode.cascade_balancer_strategy = modify.cascade_balancer_strategy
 
     if modify.cascade_routes is not None:
-        _sync_cascade_routes(db, dbnode, modify.cascade_routes)
+        _sync_cascade_routes(db, dbnode, modify.cascade_routes, commit_inbounds=False)
 
     if "hosting_traffic_limit_bytes" in modify.model_fields_set:
         cast(Any, dbnode).hosting_traffic_limit_bytes = modify.hosting_traffic_limit_bytes
@@ -2328,8 +2831,11 @@ def update_node(db: Session, dbnode: Node, modify: NodeModify) -> Node:
     if "owner_bot_id" in modify.model_fields_set:
         cast(Any, dbnode).owner_bot_id = modify.owner_bot_id
 
-    db.commit()
-    db.refresh(dbnode)
+    if commit:
+        db.commit()
+        db.refresh(dbnode)
+    else:
+        db.flush()
     return dbnode
 
 
@@ -2369,6 +2875,14 @@ def update_node_status(db: Session, dbnode: Node, status: NodeStatus, message: s
     db.commit()
     db.refresh(dbnode)
     return dbnode
+
+
+def set_node_control_session(db: Session, node_id: int, session_id: str | None) -> None:
+    dbnode = get_node_by_id(db, node_id)
+    if dbnode is None:
+        return
+    dbnode.control_session_id = session_id
+    db.commit()
 
 
 def get_bs_usage_totals(db: Session, user_id: int, period: str) -> int:
@@ -2481,12 +2995,10 @@ def get_user_bs_traffic(db: Session, dbuser: User) -> dict[str, int]:
 
 
 def _bot_settings_for_user(db: Session, dbuser: User) -> dict[str, Any]:
-    from app.db.models import BotSettings
+    del db
+    from app.subscription.bot_settings import resolve_bot_settings
 
-    if not dbuser.bot_id:
-        return apply_bot_settings_fallback(None)
-    data = db.query(BotSettings.data).filter(BotSettings.bot_id == dbuser.bot_id).scalar()
-    return apply_bot_settings_fallback(data)
+    return resolve_bot_settings(dbuser)
 
 
 def set_user_bs_extra_amount(db: Session, dbuser: User, extra_bytes: int) -> None:
@@ -2721,24 +3233,15 @@ def get_weight_snapshot(db: Session, epoch_index: int) -> dict[int, float]:
     return {row.node_id: float(row.weight) for row in rows}
 
 
-def get_active_pins(db: Session, user_id: int, now: datetime) -> dict[int, list[int]]:
-    """Активные закрепления нод юзера: host_id -> node_ids (NPVPN-2072).
-
-    Одним запросом на весь рендер подписки (горячий путь), не по хосту.
-    Уникальности (user_id, host_id) на уровне БД нет намеренно — истёкшие пины
-    остаются как история, по одной паре их может накопиться много. Берём только
-    строки с expires_at > now и, если на пару (user_id, host_id) их несколько,
-    самую свежую по created_at.
-    """
-    rows = (
-        db.query(UserNodePin)
-        .filter(UserNodePin.user_id == user_id, UserNodePin.expires_at > now)
-        .order_by(UserNodePin.host_id, UserNodePin.created_at.asc(), UserNodePin.id.asc())
-        .all()
-    )
-    pins: dict[int, list[int]] = {}
-    for row in rows:
-        pins[cast(int, row.host_id)] = list(cast(list[int], row.node_ids))
+def get_active_pins(db: Session, user_id: int, now: datetime, *, tunnel_pins=None) -> dict[int, list[int]]:
+    """Latest active row per location; ordinary pins and source-qualified targets share one query."""
+    pins = {}
+    for row in list_active_pins(db, user_id, now):
+        if row.tunnel_targets:
+            if tunnel_pins is not None:
+                tunnel_pins[row.host_id] = {(t["source_host_id"], t["node_id"]) for t in row.tunnel_targets}
+        else:
+            pins[cast(int, row.host_id)] = list(cast(list[int], row.node_ids))
     return pins
 
 
@@ -2751,6 +3254,7 @@ def create_user_node_pin(
     expires_at: datetime,
     created_by: str,
     note: str | None,
+    tunnel_targets: list[dict[str, int]] | None = None,
 ) -> UserNodePin:
     """Ставит закрепление нод хоста за юзером (NPVPN-2072).
 
@@ -2763,6 +3267,7 @@ def create_user_node_pin(
         user_id=user_id,
         host_id=host_id,
         node_ids=node_ids,
+        tunnel_targets=tunnel_targets,
         expires_at=expires_at,
         created_by=created_by,
         note=note,
@@ -3062,7 +3567,7 @@ def delete_notification_reminder_by_type(
     db.commit()
 
 
-def delete_notification_reminder(db: Session, dbreminder: NotificationReminder) -> None:
+def delete_notification_reminder(db: Session, dbreminder: NotificationReminder, *, commit: bool = True) -> None:
     """
     Deletes a specific notification reminder.
 
@@ -3071,7 +3576,10 @@ def delete_notification_reminder(db: Session, dbreminder: NotificationReminder) 
         dbreminder (NotificationReminder): The NotificationReminder object to delete.
     """
     db.delete(dbreminder)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return
 
 

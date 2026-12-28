@@ -11,6 +11,7 @@ from app.xray.config import XRayConfig
 from app.xray.core import XRayCore
 from app.xray.host_addresses import (
     addresses_from_nodes,
+    entry_nodes_by_address,
     host_has_bs_node,
     resolve_host_addresses,
     resolve_host_node_ids,
@@ -32,6 +33,7 @@ try:
 finally:
     config = XRayConfig(XRAY_JSON, api_port=api_port)
     del api_port
+core.config_factory = lambda: config.include_db_users()
 
 api = XRayAPI(config.api_host, config.api_port)
 
@@ -40,6 +42,10 @@ nodes: dict[int, XRayNode] = {}
 # Кеш тегов инбаундов Master (пусто ⇒ Master поднимает все инбаунды).
 # Обновляется через operations.refresh_master_inbounds(db).
 master_inbound_tags: list[str] = []
+
+# Число ботов на момент последней сборки кэша хостов. /sub читает его из памяти,
+# без отдельного запроса. None — кэш ещё не собирали, предикат строгий.
+panel_bot_count: int | None = None
 
 # list(...) — снимок на момент вызова: refresh_master_inbounds мутирует список
 # in-place (master_inbound_tags[:] = ...), а хук может читаться из потока
@@ -53,10 +59,13 @@ if TYPE_CHECKING:
 
 @DictStorage
 def hosts(storage: dict):
+    global panel_bot_count
     from app.db import GetDB, crud
+    from app.services.managed_host_routes import host_available
 
     storage.clear()
     with GetDB() as db:
+        panel_bot_count = crud.count_host_access_bots(db)
         for inbound_tag in config.inbounds_by_tag:
             inbound_hosts: Sequence[ProxyHost] = crud.get_hosts(db, inbound_tag)
 
@@ -66,7 +75,7 @@ def hosts(storage: dict):
                     and host.balancer_nodes_source == "selected"
                     and not resolve_host_addresses(host)
                 ):
-                    logger.warning("Host %s has no active entry addresses; omitted from subscriptions", host.id)
+                    logger.warning("Host %s has no active own entry addresses", host.id)
 
             storage[inbound_tag] = [
                 {
@@ -74,12 +83,14 @@ def hosts(storage: dict):
                     # закреплении нод в AddressContext.pick.
                     "id": host.id,
                     "remark": host.remark,
+                    "is_placeholder": bool(host.is_placeholder),
                     "address": resolve_host_addresses(host),
                     # Привязанные ноды хоста: по ним определяется БС-признак и БС-блокировки
                     # (NPVPN-1652), адрес хоста для этого не годится — он может быть доменом.
                     # Инвариант: адреса и node_ids строятся по одному множеству нод —
                     # обе функции живут рядом в host_addresses.py.
                     "node_ids": resolve_host_node_ids(host),
+                    "entry_node_ids": {a: n.id for a, n in entry_nodes_by_address(host).items()},
                     # БС-хост для суффикса расхода в имени: хотя бы одна видимая нода с is_bs.
                     # Считается здесь, чтобы /sub не ходил в БД за признаком.
                     "is_bs": host_has_bs_node(host),
@@ -120,12 +131,17 @@ def hosts(storage: dict):
                     "random_user_agent": host.random_user_agent,
                     "use_sni_as_host": host.use_sni_as_host,
                     "bot_usernames": host.bot_usernames,
+                    "legacy_panel_access": bool(host.legacy_panel_access),
                     "xhttp_extra": host.xhttp_extra,
                     "order": host.order,
                 }
                 for host in inbound_hosts
-                if not host.is_disabled
+                if host_available(host)
             ]
+
+    from app.services.location_history import topology_changed
+
+    topology_changed()
 
 
 __all__ = [

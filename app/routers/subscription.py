@@ -1,16 +1,16 @@
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Path, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as SATimeoutError
 from starlette.routing import BaseRoute
 
 from app import logger, xray
-from app.db import GetDB, Session, crud, get_db
+from app.db import GetDB, Session, checkout_db_connection, crud, get_db, get_db_for_sync_handler
 from app.db.models import User
 from app.dependencies import get_validated_sub, validate_dates
 from app.models.settings import overlay_subscription_messages
@@ -33,7 +33,9 @@ from app.subscription.subscription_service import (
     resolve_subscription_plan_by_client_type,
     resolve_subscription_plan_by_user_agent,
 )
+from app.subscription.torrent_context_builder import build_torrent_context
 from app.subscription.user_info import (
+    get_empty_subscription_user,
     get_subscription_user_info,
     get_user_note,
     resolve_device_limit_subscription_state,
@@ -69,20 +71,25 @@ client_config: dict[str, SubscriptionClientConfigEntry] = {
 router = APIRouter(tags=["Subscription"], prefix=f"/{XRAY_SUBSCRIPTION_PATH}")
 
 
-def subscription_path_taken(routes: Iterable[BaseRoute]) -> bool:
+def subscription_path_taken(routes: Iterable[BaseRoute], subscription_path: str | None = None) -> bool:
     """Занят ли путь подписки чужим маршрутом приложения (проверка при старте панели).
 
     Собственные маршруты этого роутера не в счёт: /sub и /sub/ отдают 404 на
     ссылку без токена (NPVPN-2374) и конфликтом не являются.
+    Старт передаёт путь из своего модуля: именно его подменяет проверка lifecycle.
     """
+    path = (XRAY_SUBSCRIPTION_PATH if subscription_path is None else subscription_path).strip("/")
     own_endpoints = {route.endpoint for route in router.routes if isinstance(route, APIRoute)}
-    # path есть у Route и Mount, но не объявлен в BaseRoute. Слеш на конце
-    # нормализуем: маршрут "/sub/" иначе дал бы "/sub//" и конфликт не нашёлся бы
+    # В FastAPI 0.164 путь подключённого роутера есть у контекста маршрута,
+    # а не у _IncludedRouter. Слеш на конце нормализуем: маршрут "/sub/" иначе
+    # дал бы "/sub//" и конфликт не нашёлся бы.
     paths = {
-        f"{getattr(r, 'path', '').rstrip('/')}/" for r in routes if getattr(r, "endpoint", None) not in own_endpoints
+        f"{(context.path or '').rstrip('/')}/"
+        for context in iter_route_contexts(list(routes))
+        if context.path is not None and context.endpoint not in own_endpoints
     }
     paths.add("/api/")
-    return f"/{XRAY_SUBSCRIPTION_PATH}/" in paths
+    return f"/{path}/" in paths
 
 
 def resolve_subscription_context(token: str, db: Session):
@@ -100,8 +107,26 @@ def resolve_subscription_context(token: str, db: Session):
     # If token created before user record (e.g., renamed/recreated), treat as invalid
     if dbuser.created_at and sub.get("created_at") and dbuser.created_at > sub["created_at"]:
         return None, False, None
-    revoked = bool(dbuser.sub_revoked_at and sub.get("created_at") and dbuser.sub_revoked_at > sub["created_at"])
+    revoked = False
+    if dbuser.sub_revoked_at and sub.get("created_at"):
+        revoked_at = dbuser.sub_revoked_at
+        issued_at = sub["created_at"]
+        # Current tokens round their issue time up. In the ambiguous second,
+        # timestamps cannot distinguish a pre-revoke token from the new one.
+        # DATETIME in MySQL may also discard revoke microseconds.
+        rounded_revoke = revoked_at.replace(microsecond=0) + timedelta(seconds=1)
+        revoked = bool(revoked_at > issued_at or (issued_at <= rounded_revoke and dbuser.subscription_token != token))
     return dbuser, revoked, sub.get("created_at")
+
+
+def _resolve_render_user(token: str, db: Session) -> tuple[User | None, bool]:
+    dbuser, is_revoked, _ = resolve_subscription_context(token, db)
+    if dbuser is not None and not is_revoked:
+        try:
+            crud.backfill_validated_subscription_token(db, dbuser)
+        except crud.SubscriptionChanged:
+            is_revoked = True
+    return dbuser, is_revoked
 
 
 def _update_user_sub_bg(user_id: int, user_agent: str) -> None:
@@ -161,23 +186,35 @@ def build_render_context(
     # NPVPN-2148: IP устройства для панели. Снимок реестра нод — джобы меняют словарь в других потоках.
     node_addresses = {node.address for node in list(xray.nodes.values())}
     client_ip = device_ip(get_client_ip(request), node_addresses)
-    user, device_limited, device_limited_hard, unsupported_blocks = resolve_device_limit_subscription_state(
-        user,
-        db,
-        dbuser,
-        is_revoked,
-        is_expired,
-        bot_settings,
-        user_agent=user_agent,
-        x_hwid=x_hwid,
-        x_device_os=x_device_os,
-        x_ver_os=x_ver_os,
-        x_device_model=x_device_model,
-        client_ip=client_ip,
-    )
+    try:
+        user, device_limited, device_limited_hard, unsupported_blocks = resolve_device_limit_subscription_state(
+            user,
+            db,
+            dbuser,
+            is_revoked,
+            is_expired,
+            bot_settings,
+            user_agent=user_agent,
+            x_hwid=x_hwid,
+            x_device_os=x_device_os,
+            x_ver_os=x_ver_os,
+            x_device_model=x_device_model,
+            client_ip=client_ip,
+        )
+    except crud.SubscriptionChanged:
+        is_revoked = True
+        user = get_empty_subscription_user(user)
+        device_limited = device_limited_hard = unsupported_blocks = False
     # Хосты заблокированной БС-ноды (матч по связям host→nodes) остаются в подписке на
     # своих местах, но рендерятся как мёртвые заглушки (см. generate_subscription).
     bs = build_bs_context(db, dbuser, is_revoked=is_revoked, is_expired=is_expired, bot_settings=bot_settings)
+    torrent = build_torrent_context(
+        db,
+        cast(int, dbuser.id),
+        is_revoked=is_revoked,
+        is_expired=is_expired,
+        bot_settings=bot_settings,
+    )
     # NPVPN-2072: периоды ротации берём из кэша хостов — настройка живёт на хосте, и у
     # разных хостов эпохи стартуют в разные сутки, то есть снимков весов нужно несколько.
     subset = build_address_context(
@@ -194,6 +231,7 @@ def build_render_context(
         device_limited=device_limited,
         unsupported_blocks=unsupported_blocks,
         bs=bs,
+        torrent=torrent,
         bot_settings=bot_settings,
         get_user_note=get_user_note,
     )
@@ -222,6 +260,7 @@ def build_render_context(
         bot_settings=bot_settings,
         panel_settings=panel_settings,
         bs=bs,
+        torrent=torrent,
         subset=subset,
         response_headers=response_headers,
         user_id=cast(int, dbuser.id),
@@ -236,6 +275,10 @@ def render_subscription(db: Session, ctx: SubscriptionRenderContext, plan: Subsc
     клиентского конфига (app.services.xray_templates, NPVPN-2024) через процессный
     кэш; привязка документа к серверу лежит прямо на хосте (host["client_config_id"]).
     """
+    if ctx.is_revoked and plan.config_format not in ("v2ray", "v2ray-json", "incy"):
+        return Response(status_code=403, headers=ctx.response_headers)
+    if ctx.bot_settings.get("subscription_delivery_mode") == "per_tunnel":
+        plan = SubscriptionRenderPlan("v2ray-json", False, False, "application/json")
     monthly_limit = int(ctx.panel_settings.get("bs_monthly_limit") or 0)
     personal_limit = ctx.user.bs_monthly_limit
     effective_limit = personal_limit if personal_limit is not None else monthly_limit
@@ -256,6 +299,7 @@ def render_subscription(db: Session, ctx: SubscriptionRenderContext, plan: Subsc
         unsupported_client=ctx.unsupported_blocks,
         settings=ctx.bot_settings,
         bs=ctx.bs,
+        torrent=ctx.torrent,
         db=db,
         subset=ctx.subset,
         bs_usage_suffix=bs_usage_suffix,
@@ -280,7 +324,9 @@ def user_subscription(
     request: Request,
     token: str,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    # The background update opens its own session after the response. Release
+    # the rendering session first, including its connection and transaction.
+    db: Session = Depends(get_db_for_sync_handler, scope="function"),
     user_agent: str = Header(default=""),
     x_hwid: str | None = Header(default=None),
     x_device_os: str | None = Header(default=None),
@@ -288,17 +334,13 @@ def user_subscription(
     x_device_model: str | None = Header(default=None),
 ):
     """Provides a subscription link based on the user agent (Clash, V2Ray, etc.)."""
+    # Checkout runs in the handler worker, rather than a separate dependency turn.
+    checkout_db_connection(db)
     # 1) Валидация токена и подготовка user/settings.
-    dbuser, is_revoked, _ = resolve_subscription_context(token, db)
+    dbuser, is_revoked = _resolve_render_user(token, db)
     if not dbuser:
         return render_not_found(request, db, token)
-    crud.ensure_subscription_token(db, dbuser)
     is_expired = bool(dbuser.expire and dbuser.expire > 0 and dbuser.expire < int(datetime.now(UTC).timestamp()))
-    user: UserResponse = UserResponse.model_validate(dbuser)
-    bot_settings = resolve_bot_settings(dbuser)
-    panel_settings = get_panel_settings(db)
-
-    is_limited = not is_revoked and not is_expired and crud.is_device_limit_reached(db, dbuser)
 
     accept_header = request.headers.get("Accept", "")
     if "text/html" in accept_header:
@@ -308,11 +350,14 @@ def user_subscription(
             return HTMLResponse(render_template("revoked.html", html_context))
         if is_expired:
             return HTMLResponse(render_template("expired.html", html_context))
-        if is_limited:
+        if crud.is_device_limit_reached(db, dbuser):
             return HTMLResponse(render_template("limited.html", html_context))
         return HTMLResponse(render_template(SUBSCRIPTION_PAGE_FILENAME, html_context))
 
     # 2) Общий контекст рендера (лимиты устройств, БС-контекст, заголовки).
+    user: UserResponse = UserResponse.model_validate(dbuser)
+    bot_settings = resolve_bot_settings(dbuser)
+    panel_settings = get_panel_settings(db)
     ctx = build_render_context(
         request,
         db,
@@ -331,8 +376,8 @@ def user_subscription(
     )
 
     # 3) Фоновый апдейт sub_updated_at / sub_last_user_agent — только на этом эндпоинте.
-    if not is_revoked and not is_expired:
-        background_tasks.add_task(_update_user_sub_bg, dbuser.id, user_agent)
+    if not ctx.is_revoked and not is_expired:
+        background_tasks.add_task(_update_user_sub_bg, ctx.user_id, user_agent)
 
     # 4) Выбор плана рендера по User-Agent и возврат ответа.
     plan = resolve_subscription_plan_by_user_agent(
@@ -363,11 +408,16 @@ def revoke_subscription_device(
         raise HTTPException(status_code=403, detail="Subscription is not active")
 
     dbdevice = crud.get_user_device(db, dbuser, device_id)
-    if not dbdevice or dbdevice.status != "active":
-        raise HTTPException(status_code=404, detail="Active device not found")
+    if not dbdevice:
+        raise HTTPException(status_code=404, detail="Device not found")
 
-    xray.operations.remove_device(dbuser, dbdevice)
-    crud.revoke_user_device(db, dbdevice)
+    operations = getattr(xray, "operations", None)
+    if operations is not None:
+        operations.remove_device(dbuser, dbdevice)
+    try:
+        crud.unlink_user_device(db, dbdevice, subscription_owner=dbuser)
+    except crud.SubscriptionChanged as error:
+        raise HTTPException(status_code=403, detail="Subscription is not active") from error
 
     return Response(status_code=204)
 
@@ -379,7 +429,7 @@ def user_subscription_info(
 ):
     """Retrieves detailed information about the user's subscription."""
     data = SubscriptionUserResponse.model_validate(dbuser)
-    data.devices_used = crud.count_user_devices(db, cast(User, dbuser))
+    data.devices_used = crud.count_active_devices(db, cast(User, dbuser))
     return data
 
 
@@ -423,10 +473,9 @@ def user_subscription_with_client_type(
         # Опечатка в типе клиента — тот же тупик, что и неверный токен
         return render_not_found(request, db, token)
 
-    dbuser, is_revoked, _ = resolve_subscription_context(token, db)
+    dbuser, is_revoked = _resolve_render_user(token, db)
     if not dbuser:
         return render_not_found(request, db, token)
-    crud.ensure_subscription_token(db, dbuser)
     is_expired = bool(dbuser.expire and dbuser.expire > 0 and dbuser.expire < int(datetime.now(UTC).timestamp()))
     user: UserResponse = UserResponse.model_validate(dbuser)
     bot_settings = resolve_bot_settings(dbuser)

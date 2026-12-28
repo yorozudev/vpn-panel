@@ -26,12 +26,14 @@ import { RHFInput } from "./RHFInput";
 import { hostItemSchema, hostsFormSchema } from "./schema";
 
 export const EMPTY_HOST: z.infer<typeof hostItemSchema> = {
+  managed_route_id: null,
   host: "",
   sni: "",
   port: null,
   path: null,
   address: "",
   remark: "",
+  is_placeholder: false,
   mux_enable: false,
   allowinsecure: false,
   is_disabled: false,
@@ -84,11 +86,20 @@ export const AddHostForm: FC<Props> = ({
 }) => {
   const { t } = useTranslation();
   const initialTag = defaultInboundTag || inboundTags[0] || "";
+  const emptyHost = () => ({
+    ...EMPTY_HOST,
+    inbound_tag: defaultInboundTag || inboundTags[0] || "",
+    bot_usernames: bots.length === 1 ? [bots[0].username] : [],
+  });
 
   const form = useForm<z.infer<typeof hostsFormSchema>>({
     resolver: zodResolver(hostsFormSchema),
+    // При переключении в информационный хост часть полей размонтируется.
+    // Черновик должен сохраниться до явного сохранения всей формы: пользователь
+    // может включить флаг, проверить remark и сразу вернуть обычный хост.
+    shouldUnregister: false,
     defaultValues: {
-      hosts: [{ ...EMPTY_HOST, inbound_tag: initialTag }],
+      hosts: [{ ...EMPTY_HOST, inbound_tag: initialTag, bot_usernames: bots.length === 1 ? [bots[0].username] : [] }],
     },
   });
 
@@ -96,31 +107,36 @@ export const AddHostForm: FC<Props> = ({
 
   useEffect(() => {
     const tag = defaultInboundTag || inboundTags[0] || "";
-    if (tag) {
+    if (tag && !form.getValues("hosts.0.managed_route_id")) {
       form.setValue("hosts.0.inbound_tag", tag);
     }
   }, [defaultInboundTag, inboundTags, form]);
+
+  useEffect(() => {
+    if (bots.length === 1 && form.getValues("hosts.0.bot_usernames").length === 0) {
+      form.setValue("hosts.0.bot_usernames", [bots[0].username]);
+    }
+  }, [bots, form]);
 
   const inboundTag = useWatch({
     control: form.control,
     name: "hosts.0.inbound_tag",
   });
 
+  const routeId = useWatch({ control: form.control, name: "hosts.0.managed_route_id" });
   const remark = useWatch({ control: form.control, name: "hosts.0.remark" });
+  const isPlaceholder = useWatch({ control: form.control, name: "hosts.0.is_placeholder" });
 
   const accordionErrors = form.formState.errors.hosts?.[0];
 
-  const hasAdvancedErrors = hasAdvancedFieldErrors(accordionErrors, true);
+  const hasAdvancedErrors = !isPlaceholder && hasAdvancedFieldErrors(accordionErrors, true);
 
   const handleAdd = form.handleSubmit((data) => {
     onAdded(data.hosts[0]);
 
     form.reset({
       hosts: [
-        {
-          ...EMPTY_HOST,
-          inbound_tag: defaultInboundTag || inboundTags[0] || "",
-        },
+        emptyHost(),
       ],
     });
 
@@ -146,10 +162,28 @@ export const AddHostForm: FC<Props> = ({
       >
         {inboundTag ? (
           <Flex wrap="wrap" gap={2} align="flex-start">
+            <Controller
+              control={form.control}
+              name="hosts.0.is_placeholder"
+              render={({ field }) => (
+                <Tooltip label={t("hostsDialog.placeholderHint")}>
+                  <Box as="span" alignSelf="center">
+                    <Switch
+                      aria-label={t("hostsDialog.placeholder")}
+                      isDisabled={!!routeId}
+                      isChecked={field.value}
+                      onChange={(e) => field.onChange(e.target.checked)}
+                    />
+                  </Box>
+                </Tooltip>
+              )}
+            />
+
             <FormControl w="160px" flexShrink={0}>
               <Select
                 size="sm"
                 aria-label={t("hostsDialog.selectInbound") ?? undefined}
+                isDisabled={!!routeId}
                 value={inboundTag || ""}
                 onChange={(e) =>
                   form.setValue("hosts.0.inbound_tag", e.target.value, {
@@ -157,6 +191,7 @@ export const AddHostForm: FC<Props> = ({
                   })
                 }
               >
+                {inboundTag && !inboundTags.includes(inboundTag) && <option value={inboundTag}>{inboundTag}</option>}
                 {inboundTags.map((tag) => (
                   <option key={tag} value={tag}>
                     {tag}
@@ -185,20 +220,23 @@ export const AddHostForm: FC<Props> = ({
               }}
             />
 
-            <RHFInput
-              label="Address"
-              hideLabel
-              registerProps={form.register(`${HOST_KEY}.0.address`)}
-              error={accordionErrors?.address}
-              placeholder="{SERVER_IP}"
-              rightElement={<HostInfoPopover t={t} />}
-              formControlProps={{ flex: "1.5", minW: "140px" }}
-              inputProps={{
-                size: "sm",
-                borderRadius: "4px",
-                "aria-label": "Address",
-              }}
-            />
+            {!isPlaceholder && (
+              <RHFInput
+                label="Address"
+                hideLabel
+                registerProps={form.register(`${HOST_KEY}.0.address`)}
+                error={accordionErrors?.address}
+                placeholder="{SERVER_IP}"
+                rightElement={<HostInfoPopover t={t} />}
+                formControlProps={{ flex: "1.5", minW: "140px" }}
+                inputProps={{
+                  size: "sm",
+                  borderRadius: "4px",
+                  isReadOnly: !!routeId,
+                  "aria-label": "Address",
+                }}
+              />
+            )}
 
             <Flex
               flexShrink={0}
@@ -207,24 +245,27 @@ export const AddHostForm: FC<Props> = ({
               h="32px"
               alignSelf="center"
             >
-              <Controller
-                control={form.control}
-                name={`${HOST_KEY}.0.is_disabled`}
-                render={({ field }) => (
-                  <Tooltip label={t("hostsDialog.injection.visibilityHint")}>
-                    <Box as="span">
-                      <Switch
-                        aria-label={t("hostsDialog.injection.enabled")}
-                        colorScheme="primary"
-                        isChecked={!field.value}
-                        onChange={(e) => field.onChange(!e.target.checked)}
-                      />
-                    </Box>
-                  </Tooltip>
-                )}
-              />
+              {!isPlaceholder && (
+                <Controller
+                  control={form.control}
+                  name={`${HOST_KEY}.0.is_disabled`}
+                  render={({ field }) => (
+                    <Tooltip label={t("hostsDialog.injection.visibilityHint")}>
+                      <Box as="span">
+                        <Switch
+                          aria-label={t("hostsDialog.injection.enabled")}
+                          colorScheme="primary"
+                          isChecked={!field.value}
+                          onChange={(e) => field.onChange(!e.target.checked)}
+                        />
+                      </Box>
+                    </Tooltip>
+                  )}
+                />
+              )}
 
-              <Tooltip
+              {!isPlaceholder && (
+                <Tooltip
                 label={t("hostsDialog.advancedOptions")}
                 placement="top"
               >
@@ -254,7 +295,8 @@ export const AddHostForm: FC<Props> = ({
                     />
                   )}
                 </Box>
-              </Tooltip>
+                </Tooltip>
+              )}
 
               <Button
                 type="button"

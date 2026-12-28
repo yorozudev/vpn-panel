@@ -154,6 +154,7 @@ class _FakeXrayConfig:
 
     def __init__(self, inbounds_by_protocol: dict) -> None:
         self.inbounds_by_protocol = inbounds_by_protocol
+        self.inbounds_by_tag = {i["tag"]: i for entries in inbounds_by_protocol.values() for i in entries}
 
 
 def _grant_inbound_access(
@@ -870,5 +871,6 @@ def test_range_does_not_scale_queries_with_days(db, monkeypatch):
         event.remove(db.bind, "before_cursor_execute", count)
 
     assert week == quarter, f"запросы выросли с длиной диапазона: {week} -> {quarter}"
-    # Includes one additional batch query for active client templates.
-    assert quarter <= 11, f"слишком много запросов на диапазон: {quarter}"
+    # +1 за активные шаблоны клиента, +1 за число ботов (режим соло/один/много).
+    # Один запрос на интервалы состава за весь диапазон.
+    assert quarter <= 13, f"слишком много запросов на диапазон: {quarter}"

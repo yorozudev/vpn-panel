@@ -20,6 +20,7 @@ from app.xray.device_credentials import (
     previous_device_email,
 )
 from app.xray.node_config import _NodeJsonCache, inline_local_certificates
+from app.xray.vless_encryption import inbound_client_encryption
 from app.xray.xhttp_extra import inbound_xhttp_extra
 from config import DEBUG, XRAY_EXCLUDE_INBOUND_TAGS, XRAY_FALLBACKS_INBOUND_TAG
 
@@ -149,6 +150,9 @@ class XRayConfig(dict):
                 "header_type": "",
                 "is_fallback": False,
             }
+            if inbound["protocol"] == "vless":
+                # NPVPN-2657: клиентская пара к settings.decryption (VLESS Encryption).
+                settings["encryption"] = inbound_client_encryption(inbound)
 
             # port settings
             try:

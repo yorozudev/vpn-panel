@@ -24,7 +24,7 @@ sys.modules.setdefault("app.subscription.share", _share_stub)
 
 from app.db import crud
 from app.db.base import Base
-from app.db.models import Bot, Node, ProxyHost, ProxyInbound, User, UserNodePin, host_bot_association
+from app.db.models import Bot, Node, ProxyHost, ProxyInbound, User, UserNodePin, XrayTemplate, host_bot_association
 from app.models.proxy import ProxyHost as Payload
 from app.models.proxy import ProxyHostALPN, ProxyHostFingerprint
 
@@ -339,6 +339,50 @@ def test_http_move_uses_existing_payload_and_returns_new_inbound(api, db, catalo
     assert cached == [True]
 
 
+def test_http_get_hosts_keeps_placeholders_for_editor_and_filters_partner_list(api, db, catalog):
+    client, _ = api
+    placeholder = ProxyHost(
+        inbound=catalog.source,
+        remark="Information",
+        address="",
+        is_placeholder=True,
+        alpn=ProxyHostALPN.none,
+        fingerprint=ProxyHostFingerprint.none,
+    )
+    db.add(placeholder)
+    db.commit()
+
+    editor_response = client.get("/api/hosts")
+    partner_response = client.get("/api/hosts?exclude_placeholders=true")
+
+    assert editor_response.status_code == 200, editor_response.text
+    assert partner_response.status_code == 200, partner_response.text
+    assert {host["id"] for host in editor_response.json()["SOURCE"]} == {
+        catalog.moving.id,
+        catalog.staying.id,
+        placeholder.id,
+    }
+    assert {host["id"] for host in partner_response.json()["SOURCE"]} == {
+        catalog.moving.id,
+        catalog.staying.id,
+    }
+
+
+def test_http_get_hosts_excludes_hidden_only_when_requested(api, db, catalog):
+    client, _ = api
+    catalog.moving.is_hidden = True
+    catalog.staying.host_injection = {
+        "injectHosts": [{"selector": {"type": "ids", "values": [catalog.moving.id]}, "tagPrefix": "nl"}]
+    }
+    db.commit()
+    editor = client.get("/api/hosts")
+    partner = client.get("/api/hosts?exclude_placeholders=true&exclude_hidden=true")
+    assert editor.status_code == partner.status_code == 200
+    assert catalog.moving.id in {host["id"] for host in editor.json()["SOURCE"]}
+    assert catalog.moving.id not in {host["id"] for host in partner.json()["SOURCE"]}
+    assert catalog.staying.id in {host["id"] for host in partner.json()["SOURCE"]}
+
+
 @pytest.mark.parametrize("failure", ["duplicate", "unknown", "node", "inbound", "client_config"])
 def test_http_invalid_batch_keeps_database_and_cache(api, db, catalog, failure):
     """HTTP-ошибка не публикует частичное состояние в БД/кэш."""
@@ -362,3 +406,112 @@ def test_http_invalid_batch_keeps_database_and_cache(api, db, catalog, failure):
     assert db.get(ProxyHost, catalog.moving.id).inbound_tag == "SOURCE"
     assert db.query(UserNodePin).count() == 1
     assert cached == []
+
+
+def test_http_archived_config_assignment(api, db, catalog):
+    """Повтор того же архивного id проходит. Новое назначение и чужой архивный id — 422."""
+    archived = XrayTemplate(slug="archived", title="Архив", archived_at=datetime(2026, 11, 24), archived_by="sudo")
+    other = XrayTemplate(slug="other", title="Другой", archived_at=datetime(2026, 11, 24), archived_by="sudo")
+    db.add_all([archived, other])
+    db.commit()
+    catalog.moving.client_config_id = archived.id
+    db.commit()
+    client, _cached = api
+
+    def put(source_hosts):
+        return client.put(
+            "/api/hosts",
+            json={
+                "SOURCE": [host.model_dump(mode="json") for host in source_hosts],
+                "DEST": [payload(catalog.anchor).model_dump(mode="json")],
+            },
+        )
+
+    kept = put([payload(catalog.moving, client_config_id=archived.id), payload(catalog.staying)])
+    assert kept.status_code == 200, kept.text
+    assert db.get(ProxyHost, catalog.moving.id).client_config_id == archived.id
+
+    switched = put([payload(catalog.moving, client_config_id=other.id), payload(catalog.staying)])
+    assert switched.status_code == 422, switched.text
+    assert db.get(ProxyHost, catalog.moving.id).client_config_id == archived.id
+
+    created = put(
+        [
+            payload(catalog.moving, client_config_id=archived.id),
+            payload(catalog.staying),
+            Payload(remark="new", address="new.example", client_config_id=archived.id),
+        ]
+    )
+    assert created.status_code == 422, created.text
+    assert db.query(ProxyHost).filter(ProxyHost.remark == "new").count() == 0
+
+    placeholder = put(
+        [
+            payload(catalog.moving, client_config_id=archived.id),
+            payload(catalog.staying),
+            Payload(remark="info", is_placeholder=True, client_config_id=archived.id),
+        ]
+    )
+    assert placeholder.status_code == 200, placeholder.text
+    info = db.query(ProxyHost).filter(ProxyHost.remark == "info").one()
+    assert info.is_placeholder is True
+    assert info.client_config_id is None
+    assert db.get(ProxyHost, catalog.moving.id).client_config_id == archived.id
+
+
+def test_delete_waits_for_torrent_restore(db, catalog):
+    from app.db.models import TorrentRestriction
+
+    row = TorrentRestriction(
+        user_id=catalog.pin.user_id,
+        host_id=catalog.moving.id,
+        revision=1,
+        state="pending",
+        reason="TORRENT",
+        targets=[[catalog.node.id, "SOURCE"]],
+        blocked_until=datetime(2020, 1, 1),
+    )
+    db.add(row)
+    db.commit()
+    request = {"SOURCE": [payload(catalog.staying)]}
+    with pytest.raises(ValueError, match="восстанов"):
+        crud.update_hosts_batch(db, request)
+    assert db.get(ProxyHost, catalog.moving.id)
+    row.state = "released"
+    db.commit()
+    crud.update_hosts_batch(db, request)
+    assert not db.get(ProxyHost, row.host_id)
+
+
+@pytest.mark.parametrize(
+    ("reason", "active", "expected"),
+    [
+        ("TORRENT", True, "за торренты"),
+        ("BOTNET", True, "за ботнет-трафик"),
+        ("BOTNET", False, "Дождитесь восстановления доступа"),
+    ],
+)
+def test_delete_explains_restriction_in_admin_notification(api, db, catalog, reason, active, expected):
+    """Текст detail попадает в уведомление редактора локаций без преобразования."""
+    from app.db.models import TorrentRestriction
+
+    client, cached = api
+    db.add(
+        TorrentRestriction(
+            user_id=catalog.pin.user_id,
+            host_id=catalog.moving.id,
+            revision=1,
+            state="applied" if active else "pending",
+            reason=reason,
+            targets=[[catalog.node.id, "SOURCE"]],
+            blocked_until=datetime(2099 if active else 2020, 1, 1),
+        )
+    )
+    db.commit()
+    response = client.put("/api/hosts", json={"SOURCE": [payload(catalog.staying).model_dump(mode="json")]})
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert f"Нельзя удалить локацию «Moving» (№{catalog.moving.id})" in detail
+    assert expected in detail
+    assert ("Снимите ограничения" in detail) == active
+    assert not cached

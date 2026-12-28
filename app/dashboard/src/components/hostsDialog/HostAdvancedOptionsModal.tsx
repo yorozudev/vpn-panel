@@ -1,5 +1,6 @@
 import {
   Button,
+  Box,
   Modal,
   ModalBody,
   ModalCloseButton,
@@ -8,9 +9,10 @@ import {
   ModalHeader,
   ModalOverlay,
   Text,
+  Switch,
 } from "@chakra-ui/react";
 import { FC, useEffect, useState } from "react";
-import { useFormContext } from "react-hook-form";
+import { Controller, useFormContext, useWatch } from "react-hook-form";
 import { z } from "zod";
 import {
   HostAdvancedOptions,
@@ -20,6 +22,7 @@ import { thinScrollbarSx } from "utils/thinScrollbar";
 import { isSameHostValues } from "./hostValues";
 import { hostItemSchema, hostsFormSchema } from "./schema";
 import { UnsavedChangesDialog, UnsavedChangesNote } from "./UnsavedChanges";
+import { RHFInput } from "./RHFInput";
 
 type HostValues = z.infer<typeof hostItemSchema>;
 type HostsForm = z.infer<typeof hostsFormSchema>;
@@ -50,6 +53,8 @@ export const HostAdvancedOptionsModal: FC<Props> = ({
 }) => {
   const { t, index } = advancedOptionsProps;
   const form = useFormContext<HostsForm>();
+  const routeId = useWatch({control:form.control, name:`hosts.${index}.managed_route_id`});
+  const isPlaceholder = useWatch({ control: form.control, name: `hosts.${index}.is_placeholder` });
 
   const [snapshot, setSnapshot] = useState<HostValues | null>(null);
   const [isSaving, setIsSaving] = useState(false);
@@ -76,6 +81,7 @@ export const HostAdvancedOptionsModal: FC<Props> = ({
           shouldDirty: true,
         });
       });
+      form.setValue(`hosts.${index}.manual_route_fields`, snapshot.manual_route_fields);
       form.clearErrors(`hosts.${index}`);
     }
   };
@@ -157,7 +163,57 @@ export const HostAdvancedOptionsModal: FC<Props> = ({
             pb={2}
             sx={{ overscrollBehavior: "contain", ...thinScrollbarSx }}
           >
-            <HostAdvancedOptions {...advancedOptionsProps} />
+            {/* Заглушка (NPVPN-2383) — строка-опция в рамке: название и пояснение
+                видны сразу, а не только в тултипе, переключатель справа. Вся строка —
+                <label>, кликабельна целиком. */}
+            <Box
+              as="label"
+              mb={3}
+              display="flex"
+              alignItems="center"
+              gap={3}
+              borderWidth="1px"
+              borderRadius="md"
+              px={3}
+              py={2}
+              cursor="pointer"
+            >
+              <Box flex="1" minW={0}>
+                <Text fontSize="sm" fontWeight="medium">
+                  {t("hostsDialog.placeholder")}
+                </Text>
+                <Text fontSize="xs" color="gray.500">
+                  {t("hostsDialog.placeholderHint")}
+                </Text>
+              </Box>
+              <Controller
+                control={form.control}
+                name={`hosts.${index}.is_placeholder`}
+                render={({ field }) => (
+                  <Switch
+                    aria-label={t("hostsDialog.placeholder")}
+                    isDisabled={!!routeId}
+                    isChecked={field.value}
+                    onChange={(e) => field.onChange(e.target.checked)}
+                  />
+                )}
+              />
+            </Box>
+            {isPlaceholder && !advancedOptionsProps.hideRemarkAddress && (
+              <RHFInput
+                label={t("hostsDialog.remark")}
+                registerProps={form.register(`hosts.${index}.remark`)}
+                error={form.formState.errors.hosts?.[index]?.remark}
+              />
+            )}
+            <HostAdvancedOptions
+              {...advancedOptionsProps}
+              baseline={snapshot as Record<string, unknown> | null}
+              isPlaceholder={isPlaceholder}
+              hideRemarkAddress={
+                isPlaceholder || advancedOptionsProps.hideRemarkAddress
+              }
+            />
           </ModalBody>
           <ModalFooter gap={2}>
             {snapshot && (

@@ -23,12 +23,12 @@ def expire_device_credentials(now: datetime | None = None) -> None:
                     and_(
                         UserDevice.vless_uuid.isnot(None),
                         UserDevice.vless_uuid_expires_at.isnot(None),
-                        UserDevice.vless_uuid_expires_at <= now,
+                        UserDevice.vless_uuid_expires_at <= now,  # type: ignore[arg-type]
                     ),
                     and_(
                         UserDevice.previous_vless_uuid.isnot(None),
                         UserDevice.previous_vless_uuid_expires_at.isnot(None),
-                        UserDevice.previous_vless_uuid_expires_at <= now,
+                        UserDevice.previous_vless_uuid_expires_at <= now,  # type: ignore[arg-type]
                     ),
                 ),
             )

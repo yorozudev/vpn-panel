@@ -7,8 +7,11 @@ expired / limited / revoked.html — обёртки: задают page_state и 
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
+import shutil
+import subprocess
 
 import jinja2
 import pytest
@@ -16,20 +19,35 @@ import pytest
 _ROOT = pathlib.Path(__file__).parent.parent
 _DIR = _ROOT / "app" / "templates" / "subscription"
 _CABINET = "https://cab.example.com"
+_SERVICE_NAME = 'Тестовый VPN "Плюс"'
+_NODE = shutil.which("node")
 
 
-def _render(template: str, *, web_url: str = _CABINET, pay_url: str = "") -> str:
+def _render(
+    template: str,
+    *,
+    web_url: str = _CABINET,
+    pay_url: str = "",
+    subscription_url: str = "",
+    devices: list[dict] | None = None,
+    device_limit: int | None = None,
+) -> str:
     env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(_DIR)), undefined=jinja2.ChainableUndefined)
     ctx = {
         "pay_url": pay_url,
         "token": "TOKEN",
-        "devices_json": "[]",
+        "devices_json": json.dumps(devices or []),
         "client_apps": {},
-        "user": {},
-        "devices": [],
+        "user": {
+            "subscription_url": subscription_url,
+            "device_limit": device_limit,
+            "status": {"value": "expired" if template == "expired.html" else "active"},
+        },
+        "devices": devices or [],
         "sub_path": "sub",
         "web_url": web_url,
         "bot_url": "",
+        "service_name": _SERVICE_NAME,
         "show_ads": True,
         "sub_statics": "/statics/subscription/",
         "support": {"mode": "none"},
@@ -71,6 +89,13 @@ def test_regular_page_has_no_state_card():
     assert "state-card" not in html
 
 
+def test_regular_page_reuses_state_card_when_limited_devices_remain():
+    html = _render("index.html", devices=[{"status": "active"}, {"status": "limited"}])
+    assert html.count('class="state-card"') == 1
+    assert "Чтобы вернуть доступ, обновите подписку на устройстве" in html
+    assert "Войти в личный кабинет" in html
+
+
 def _fallback(html: str) -> str:
     match = re.search(r'<div class="state-fallback">(.*?)</main>', html, re.S)
     assert match, "нет заглушки «Настроек»"
@@ -82,13 +107,13 @@ def _fallback(html: str) -> str:
     [
         ("revoked.html", "Ключ доступа устарел", "data-cabinet-link>Войти в личный кабинет"),
         ("expired.html", "Подписка истекла", 'href="https://pay.example/TOKEN" class="primary-btn"'),
-        ("limited.html", "Лимит устройств достигнут", "data-cabinet-link>Войти в личный кабинет"),
     ],
 )
 def test_settings_replaced_by_fallback_in_states(template, title, button):
     # QR и инструкции в состояниях не сработают — вместо них заглушка с действием
     html = _render(template, pay_url="https://pay.example")
     assert 'id="qrcode-main"' not in html
+    assert "Отправить ключ" not in html
     fallback = _fallback(html)
     assert f">{title}<" in fallback
     assert button in fallback
@@ -100,8 +125,28 @@ def test_regular_page_keeps_settings():
     assert "state-fallback" not in html
 
 
-def test_apple_region_notice_only_on_apple_tabs():
-    """NPVPN-2362: на iOS и Mac до кнопок скачивания — ссылка на инструкцию смены региона App Store."""
+def test_limited_page_keeps_full_setup_including_qr_and_download_links():
+    html = _render(
+        "limited.html",
+        subscription_url="https://sub.example.test/sub/TOKEN",
+        devices=[{"status": "active"}],
+        device_limit=1,
+    )
+
+    assert "Как настроить VPN" in html
+    assert "state-fallback" not in html
+    assert 'x-show="selectedOs === \'QR\'" class="qr-wrapper"' in html
+    assert 'id="qrcode-main"' in html
+    assert "Отправить ключ" in html
+    assert 'x-show="selectedOs !== \'QR\'" class="setup-steps"' in html
+    assert "Скачайте приложение" in html
+    assert ':href="link.url"' in html
+    assert ':href="`${selectedApp.scheme}://add/${user.subscription_url}`"' in html
+
+
+def test_qr_scripts_load_before_alpine():
+    """NPVPN-2368: Alpine рисует QR в init() сразу после своего defer-скрипта — qrcode.min.js и
+    qr-code.js должны выполниться раньше, иначе «QRCode is not defined» и вместо кода один логотип."""
     html = _render("index.html")
     notice = re.search(r'<template x-if="([^"]*)">\s*<div class="setup-notice">(.*?)</template>', html, re.S)
     assert notice, "нет подсказки о смене региона"
@@ -110,6 +155,226 @@ def test_apple_region_notice_only_on_apple_tabs():
     )
     assert 'href="https://happ.info/ru/apple-region/"' in notice.group(2)
     assert html.index('class="setup-notice"') < html.index('class="app-chips"')
+    order = [html.index(name) for name in ("vendor/js/qrcode.min.js", "scripts/qr-code.js", "vendor/js/alpinejs.js")]
+    assert order == sorted(order)
+
+
+def test_qr_block_has_logo_src_and_no_overlay_logo():
+    # логотип рисуется внутрь картинки кода, а не отдельным <img> поверх (NPVPN-2368)
+    html = _render("index.html")
+    assert 'id="qrcode-main" data-logo-src="/statics/subscription/assets/qr-logo.png?v=' in html
+    assert "qr-code__logo" not in html
+
+
+def _copy_button(html: str, section_class: str, end: str) -> re.Match[str]:
+    section = html.split(f'class="{section_class}"', 1)[1].split(end, 1)[0]
+    button = re.search(
+        r'<button[^>]*class="text-btn copy-key-btn"[^>]*@click="([^"]+)"[^>]*>(.*?)</button>', section, re.S
+    )
+    assert button, f"нет кнопки копирования в {section_class}"
+    return button
+
+
+def test_subscription_copy_and_toast_controls_render():
+    html = _render("index.html")
+    assert "<span>Скопировать ключ</span>" in _copy_button(html, "qr-wrapper", 'class="setup-steps"').group(2)
+    assert "<span>Копировать ключ</span>" in _copy_button(html, "setup-card__actions", "</section>").group(2)
+    toast = re.search(r'<div class="toast"[^>]*>', html)
+    assert toast
+    assert 'role="status"' in toast[0]
+    assert ":inert=" in toast[0]
+    assert ":aria-hidden=" not in toast[0]
+    close = re.search(r'<button[^>]*class="toast__close"[^>]*>', html)
+    assert close
+    assert 'type="button"' in close[0]
+    assert 'aria-label="Закрыть"' in close[0]
+
+
+def _qr_share_controls(html: str) -> dict[str, str]:
+    qr, platform_content = html.split('class="qr-wrapper"', 1)[1].split('class="setup-steps"', 1)
+    assert "Подключите другое устройство" in qr
+    assert "Один ключ для всех устройств с учётом лимита тарифа" in qr
+    assert "Отправить ключ" in qr
+    assert "Отправить ключ" not in platform_content
+    assert "Отправьте ключ на другое устройство, чтобы подключить VPN без Telegram" in qr
+    assert "Вы также можете скопировать ключ и отправить его по почте или через мессенджер" in qr
+    assert "Не удалось скопировать ключ</strong>" in qr
+    assert "Не удалось отправить ключ</strong>" in qr
+    assert "Скопируйте его и отправьте вручную." in qr
+    assert "Выделите и скопируйте его вручную." in qr
+    assert re.search(r'<input[^>]*aria-label="Ссылка подписки"[^>]*:value="user.subscription_url"[^>]*readonly', qr)
+    share = re.search(
+        r'<button[^>]*class="text-btn qr-share-btn"[^>]*x-show="([^"]+)"[^>]*:disabled="([^"]+)"[^>]*@click="([^"]+)"',
+        qr,
+    )
+    description = re.search(r'<p class="qr-transfer__description" x-show="([^"]+)" x-text="([^"]+)"', qr)
+    feedback = re.search(r'<div class="setup-notice qr-share-feedback" x-show="([^"]+)"', qr)
+    close_hint = re.search(r'<button[^>]*class="qr-share-feedback__close"[^>]*@click="([^"]+)"', qr)
+    assert share and description and feedback and close_hint
+    return {
+        "shareVisibility": share[1],
+        "shareDisabled": share[2],
+        "shareHandler": share[3],
+        "descriptionVisibility": description[1],
+        "descriptionText": description[2],
+        "feedbackVisibility": feedback[1],
+        "closeShareHint": close_hint[1],
+    }
+
+
+@pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")
+@pytest.mark.parametrize(
+    ("subscription_url", "expected_url"),
+    [
+        ("https://sub.example.test/sub/TOKEN", "https://sub.example.test/sub/TOKEN"),
+        ("/sub/TOKEN", "https://panel.example.test/sub/TOKEN"),
+    ],
+)
+def test_subscription_copy_share_and_feedback(subscription_url, expected_url):
+    html = _render("index.html", subscription_url=subscription_url)
+    controller = next(
+        script for script in re.findall(r"<script>(.*?)</script>", html, re.S) if "Alpine.data(" in script
+    )
+    close = re.search(r'<button[^>]*class="toast__close"[^>]*\bx-ref="([^"]+)"[^>]*@click="([^"]+)"', html)
+    inert = re.search(r'<div class="toast"[^>]*:inert="([^"]+)"', html)
+    assert close and inert
+    scenario = {
+        "controller": controller,
+        "copyHandlers": [
+            _copy_button(html, "qr-wrapper", 'class="setup-steps"').group(1),
+            _copy_button(html, "setup-card__actions", "</section>").group(1),
+        ],
+        "closeRef": close[1],
+        "closeHandler": close[2],
+        "inertBinding": inert[1],
+        "expectedUrl": expected_url,
+        **_qr_share_controls(html),
+        "expectedShareText": (
+            f"Подключение к {_SERVICE_NAME}\n\n"
+            "Откройте ссылку на нужном устройстве и следуйте инструкции:\n\n"
+            f"{expected_url}"
+        ),
+    }
+    result = subprocess.run(
+        [_NODE, str(pathlib.Path(__file__).with_name("js") / "subscription_copy_harness.js")],
+        input=json.dumps(scenario),
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_apple_install_instructions_differ_for_ios_and_macos():
+    """NPVPN-2355/2467: инструкция iOS и меню загрузок Mac на странице подписки."""
+    html = _render("index.html")
+    ios_start = html.index("""<template x-if="currentPlatform === 'ios'">""")
+    mac_start = html.index("""<template x-if="currentPlatform === 'macos'">""")
+    other_start = html.index('x-if="primaryApps.length &&', mac_start)
+    ios, macos = html[ios_start:mac_start], html[mac_start:other_start]
+
+    assert 'id="ios-region-guide" x-show="iosRegionOpen"' in ios
+    warning = "Если приложение уже установлено, не удаляйте его."
+    assert ios.index(warning) < ios.index('id="ios-region-guide"')
+    assert warning not in macos
+    assert ios.index('id="ios-region-guide"') < ios.index("Не получается сменить регион?")
+    assert "Нажмите «Контент и покупки»" in ios
+    assert ios.index("«Контент и покупки»") < ios.index("«Просмотреть»") < ios.index("«Страна/регион»")
+    assert "Выберите «Казахстан», нажмите «Продолжить» и примите условия Apple." in ios
+    assert "Пример заполнения для Казахстана" in ios
+    assert ios.count('data-value="Нур-Султан"') == 2
+    assert 'data-value="101000"' in ios and 'data-value="999 9999999"' in ios
+    assert "<span>Pavlodar</span>" in ios
+    assert "Имя (First Name)" not in ios
+    assert "copyToClipboard($el.dataset.value, 'Скопировано: ' + $el.dataset.value)" in ios
+    assert (
+        ios.index('href="https://support.apple.com/ru-ru/108647"')
+        < ios.index("В этом же разделе войдите в дополнительный аккаунт")
+        < ios.index("Откройте App Store и скачайте нужное приложение")
+        < ios.index("снова войдите в основной")
+    )
+    assert "happ-instrukciya-720x1280-web.mp4" in ios
+    assert "installButtonLabel(app, link, kind)" in ios
+    assert "kind === 'site'" in ios
+    assert "siteLinkAsIcon(app)" in ios
+    assert "installButtonLabel" not in macos
+    assert "siteLinkAsIcon" not in macos
+
+    assert "Скачайте приложение напрямую" in macos
+    assert "happ-desktop/releases/latest/download/Happ.macOS.universal.dmg" in html
+    assert "incy-platforms/main/RELEASE.json" in html
+    assert 'href="https://support.apple.com/ru-ru/118283"' in macos
+    assert "Об этом Mac" in macos
+    assert "macPrimaryOptions" in macos and "macAlternativeOptions" in macos
+    assert "option.direct.length" in macos and "option.store.length" in macos
+    assert 'x-if="option.officialSite"' in macos
+
+
+@pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")
+def test_subscription_mac_download_behavior():
+    html = _render("index.html")
+    controller = next(
+        script for script in re.findall(r"<script>(.*?)</script>", html, re.S) if "Alpine.data(" in script
+    )
+    result = subprocess.run(
+        [_NODE, str(pathlib.Path(__file__).with_name("js") / "subscription_mac_downloads_harness.js")],
+        input=controller,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _assert_install_chip_bindings(html: str) -> None:
+    assert 'x-for="link in installButtons(app)"' in html
+    assert 'x-data="{ kind: installLinkKind(link.url) }"' in html
+    assert ':href="link.url"' in html
+    assert ':href="siteLinkAsIcon(app).url"' in html
+
+    link_start = html.index('class="app-chip app-chip--platform"')
+    link = html[link_start : html.index("</a>", link_start)]
+    file_block = link[link.index("kind === 'file'") : link.index("kind === 'site'")]
+    site_block = link[link.index("kind === 'site'") :]
+
+    assert "getAppIcon(app)" in link
+    assert "installButtonLabel(app, link, kind)" in link
+    assert "selectClient(app)" in link
+    assert "M12 3v12" in file_block
+    assert "M12 3v12" not in site_block
+
+
+def test_platform_chips_keep_store_look_and_mark_file_downloads():
+    """NPVPN-2528: название клиента и действие находятся в одной ссылке."""
+    html = _render("index.html")
+    marker = "x-if=\"primaryApps.length && currentPlatform !== 'ios' && currentPlatform !== 'macos'\""
+    primary_start = html.index(marker)
+    download_card = html.rfind("Скачайте приложение", 0, primary_start)
+    assert download_card != -1
+    section = html[primary_start : html.index("Добавьте ключ", primary_start)]
+    alternatives_at = section.index("Также подойдут")
+
+    _assert_install_chip_bindings(section[:alternatives_at])
+    _assert_install_chip_bindings(section[alternatives_at:])
+
+
+@pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")
+def test_subscription_file_download_detection():
+    html = _render("index.html")
+    controller = next(
+        script for script in re.findall(r"<script>(.*?)</script>", html, re.S) if "Alpine.data(" in script
+    )
+    result = subprocess.run(
+        [_NODE, str(pathlib.Path(__file__).with_name("js") / "subscription_file_download_harness.js")],
+        input=controller,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_expired_fallback_without_pay_leads_to_cabinet():
@@ -127,6 +392,19 @@ def test_revoked_card_on_tariff():
     assert html.count('class="state-card"') == 1
     assert "вставьте новый ключ" in html
     assert ">Ключ доступа устарел<" in html
+
+
+def test_revoked_page_does_not_reveal_current_subscription_url():
+    # NPVPN-2499: после отзыва в HTML и скрипте нет нового ключа — только старый адрес в запросе
+    secret = "https://vpn.example/sub/NEW-WORKING-TOKEN"
+    html = _render("revoked.html", subscription_url=secret)
+    assert "NEW-WORKING-TOKEN" not in html
+
+
+@pytest.mark.parametrize("template", ["index.html", "expired.html", "limited.html"])
+def test_open_pages_still_contain_subscription_url(template):
+    secret = "https://vpn.example/sub/NEW-WORKING-TOKEN"
+    assert secret in _render(template, subscription_url=secret)
 
 
 def test_expired_card_on_tariff_with_pay_and_cabinet():
@@ -159,11 +437,8 @@ def test_card_without_cabinet_link_has_no_cabinet_button():
         ),
         (
             "limited.html",
-            ["Чтобы подключить больше устройств&nbsp;— войдите", "увеличьте лимит в&nbsp;личном кабинете"],
-            [
-                "удалите одно из&nbsp;подключённых",
-                "Удалите одно из&nbsp;подключённых устройств, чтобы подключить новое",
-            ],
+            ["Чтобы подключить больше устройств&nbsp;— войдите"],
+            ["освободите место в&nbsp;лимите"],
         ),
     ],
 )
@@ -174,18 +449,18 @@ def test_texts_mention_cabinet_only_when_it_exists(template, with_cabinet, witho
     assert not any(text in html for text in without_cabinet)
     html = _render(template, web_url="")
     assert "личн" not in html.split('class="state-card__text"', 1)[1].split("</p>", 1)[0]
-    assert "личн" not in _fallback(html).split('class="state-fallback__text"', 1)[1].split("</p>", 1)[0]
+    if template == "revoked.html":
+        assert "личн" not in _fallback(html).split('class="state-fallback__text"', 1)[1].split("</p>", 1)[0]
     assert all(text in html for text in without_cabinet)
 
 
 def test_limited_shows_limit_and_hides_add_device():
     html = _render("limited.html")
-    assert "&nbsp;— лимит устройств достигнут" in html
+    assert "activeDeviceCount > deviceLimit ? 'превышен' : 'достигнут'" in html
     assert "Добавить устройства" not in html
+    assert "Без доступа к VPN" in html
     assert "Чтобы подключить больше устройств" in html
     assert html.count('class="state-card"') == 1
-    # перезагрузка после удаления — только когда устройств стало меньше лимита (как «cleared» опроса)
-    assert "this.devices.length < this.deviceLimit" in html
 
 
 @pytest.mark.parametrize(
@@ -193,8 +468,8 @@ def test_limited_shows_limit_and_hides_add_device():
     [
         # обычная: перезагрузка при достижении лимита и при отзыве токена
         ("index.html", ['data-device-limit-mode="reached"', 'data-reload-on-gone="true"'], []),
-        # лимит: перезагрузка, когда устройство освободилось; «reached» здесь перезагружал бы вечно
-        ("limited.html", ['data-device-limit-mode="cleared"'], ["reached", "data-reload-on-gone"]),
+        # лимит: перезагрузка, когда место освободилось или токен отозвали
+        ("limited.html", ['data-device-limit-mode="cleared"', 'data-reload-on-gone="true"'], ["reached"]),
         # истекла: только смена статуса
         ("expired.html", [], ["data-device-limit-mode", "data-reload-on-gone"]),
     ],
@@ -231,10 +506,58 @@ def test_tariff_card_title_only_under_other_page_title(template, has_title):
     assert ('<h3 class="tariff-card__title">Тариф</h3>' in _render(template)) is has_title
 
 
+@pytest.mark.skipif(_NODE is None, reason="Для выполнения контроллера подписки нужен Node.js")
+@pytest.mark.parametrize("template", ["index.html", "limited.html", "expired.html"])
+def test_subscription_device_requests(template):
+    """Проверяем подтверждение отзыва, опрос лимита и смену статуса после ответа защитной страницы."""
+    html = _render(template)
+    controller = next(
+        script for script in re.findall(r"<script>(.*?)</script>", html, re.S) if "Alpine.data(" in script
+    )
+    poll = _poll_script(html)
+    assert poll
+    scenario = {
+        "controller": controller,
+        "limited": template == "limited.html",
+        "expired": template == "expired.html",
+        "poll": (_DIR / "scripts/status-poll.js").read_text(encoding="utf-8"),
+        "attributes": dict(re.findall(r'data-([\w-]+)="([^"]*)"', poll)),
+    }
+    result = subprocess.run(
+        [_NODE, str(pathlib.Path(__file__).with_name("js") / "subscription_devices_harness.js")],
+        input=json.dumps(scenario),
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_device_delete_icon_is_cross():
     html = _render("index.html")
     assert 'd="M7 7L12 12M12 12L17 17M12 12L7 17M12 12L17 7"' in html
     assert "clip0_5280_1914" not in html
+
+
+def test_device_delete_icon_uses_text_color():
+    # на macOS штрих currentColor у кнопки с системным видом не рисуется:
+    # крестик должен брать цвет текста страницы, а кнопка — без системного вида
+    css = (_DIR / "styles" / "components.css").read_text(encoding="utf-8")
+    delete = css.split(".device-card__delete {", 1)[1].split("}", 1)[0]
+    assert "color: var(--text-primary)" in delete
+    # "appearance: none" входит в "-webkit-appearance: none", поэтому имя свойства
+    # проверяем с начала строки
+    assert re.search(r"(?m)^\s*appearance:\s*none\s*;", delete)
+    assert re.search(r"(?m)^\s*-webkit-appearance:\s*none\s*;", delete)
+    assert "currentColor" not in delete
+    svg = css.split(".device-card__delete svg {", 1)[1].split("}", 1)[0]
+    assert "stroke: var(--text-primary)" in svg
+    assert "currentColor" not in svg
+    # у линии крестика свой stroke="currentColor" в разметке; правило на path его перекрывает
+    path = css.split(".device-card__delete svg path {", 1)[1].split("}", 1)[0]
+    assert "stroke: var(--text-primary)" in path
+    assert "currentColor" not in path
 
 
 def _settings_header(html: str) -> str:
@@ -247,9 +570,9 @@ def _settings_header(html: str) -> str:
     ("template", "pay_url", "has_cabinet_icon"),
     [
         ("index.html", "", True),
+        ("limited.html", "", True),
         # в заглушке кнопка «Войти в личный кабинет» — иконку кабинета в шапке не дублируем
         ("revoked.html", "", False),
-        ("limited.html", "", False),
         ("expired.html", "", False),
         # в заглушке «Оплатить» — кабинет остаётся в шапке
         ("expired.html", "https://pay.example", True),
@@ -266,12 +589,17 @@ def test_settings_header_cabinet_icon_not_duplicated(template, pay_url, has_cabi
 )
 def test_device_delete_only_where_server_allows(template, can_delete):
     # ключ устарел / подписка истекла — сервер отклоняет удаление (403), крестик не показываем
-    assert ('class="device-card__delete"' in _render(template)) is can_delete
+    html = _render(template, devices=[{"status": "limited"}])
+    assert ('class="device-card__delete"' in html) is can_delete
+    assert ('x-text="deviceAccessHint"' in html) is can_delete
 
 
-def test_tariff_device_count_is_live():
-    # после удаления устройства счётчик на «Тарифе» обновляется без перезагрузки
-    assert 'x-text="deviceLimit > 0 ? `${deviceCount} из ${deviceLimit}` : deviceCount"' in _render("index.html")
+@pytest.mark.parametrize(("limit", "expected"), [(2, "1 из 2"), (None, "1")])
+def test_tariff_device_count_is_live(limit, expected):
+    """На тарифе до и после загрузки JS занятые места считаются только по active."""
+    html = _render("index.html", devices=[{"status": "active"}, {"status": "limited"}], device_limit=limit)
+    binding = 'x-text="deviceLimit > 0 ? `${activeDeviceCount} из ${deviceLimit}` : activeDeviceCount"'
+    assert f"<dd {binding}>{expected}</dd>" in html
 
 
 def test_linux_command_only_for_deb():
@@ -279,3 +607,73 @@ def test_linux_command_only_for_deb():
     html = _render("index.html")
     assert "selectedOs === 'Linux' && linuxDebUrl" in html
     assert 'x-text="linuxInstallCommand"' in html
+
+
+@pytest.mark.skipif(_NODE is None, reason="нужен Node.js для исполнения скрипта страницы подписки")
+def test_revoke_only_hides_device_after_panel_confirmation():
+    """Промежуточный сервер может вернуть HTML с HTTP 200 вместо успешного 204."""
+    html = _render("limited.html")
+    controller = next(
+        script for script in re.findall(r"<script>(.*?)</script>", html, re.S) if "Alpine.data(" in script
+    )
+    script = (
+        """
+        const assert = require('node:assert/strict');
+        const initialDevices = [{id: 42, status: 'active'}, {id: 43, status: 'limited'}];
+        let reloads = 0;
+        const history = {state: null, replaceState: (state) => {history.state = state;}};
+        const window = {history, location: {reload: () => {reloads++}}};
+        let state, errors = 0, status = 200;
+        const toasts = [];
+        let makeState;
+        const Alpine = {data: (_, factory) => {makeState = factory; state = factory();}};
+        const document = {addEventListener: (_, callback) => callback()};
+        const fetch = async () => ({status, ok: true, headers: new Map()});
+        const alert = () => {errors++};
+    """
+        + controller
+        + """
+        (async () => {
+            state.showToast = (message, kind) => toasts.push([message, kind]);
+            state.deviceLimit = 1;
+            assert.equal(state.deviceAccessHint, 'Освободите место: удалите 1 подключённое устройство');
+            await state.revokeDevice(42);
+            assert.equal(state.devices.length, 2);
+            assert.equal(reloads, 0);
+            assert.equal(errors, 1);
+            assert.deepEqual(toasts, []);
+            status = 204;
+            await state.revokeDevice(43);
+            assert.deepEqual(state.devices.map(device => device.id), [42]);
+            assert.equal(reloads, 0);
+            assert.equal(history.state, null);
+            assert.deepEqual(toasts, [['Устройство удалено', 'success']]);
+            state.devices = initialDevices;
+            await state.revokeDevice(42);
+            assert.deepEqual(state.devices.map(device => device.id), [43]);
+            assert.equal(reloads, 1);
+            assert.equal(state.deviceAccessHint, 'Чтобы вернуть доступ, обновите подписку на устройстве');
+            assert.deepEqual(history.state.subscriptionDeviceRemoval, {stayOnDevices: true});
+            assert.equal(errors, 1);
+
+            const restored = makeState();
+            restored.pageState = '';
+            restored.currentPage = 'settings';
+            restored.$nextTick = restored.$watch = () => {};
+            restored.showToast = (message, kind) => toasts.push([message, kind]);
+            toasts.length = 0;
+            restored.init();
+            assert.equal(restored.currentPage, 'devices');
+            assert.deepEqual(toasts, [['Устройство удалено', 'success']]);
+            assert.equal(history.state.subscriptionDeviceRemoval, undefined);
+
+            state.deviceLimit = 3;
+            state.devices = Array.from({length: 5}, () => ({status: 'active'}));
+            assert.equal(state.deviceAccessHint, 'Освободите место: удалите 3 подключённых устройства');
+            state.devices = Array.from({length: 7}, () => ({status: 'active'}));
+            assert.equal(state.deviceAccessHint, 'Освободите место: удалите 5 подключённых устройств');
+        })().catch(error => {console.error(error); process.exitCode = 1;});
+    """
+    )
+    result = subprocess.run([_NODE, "-e", script], capture_output=True, text=True, timeout=15, check=False)
+    assert result.returncode == 0, result.stderr

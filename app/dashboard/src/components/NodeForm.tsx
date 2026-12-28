@@ -38,6 +38,7 @@ type NodeFormType = FC<{
   btnProps?: Partial<ButtonProps>;
   btnLeftAdornment?: ReactNode;
   addAsHost?: boolean;
+  isNew?: boolean;
   nodeSettings?: {
     min_node_version: string;
     certificate: string;
@@ -71,6 +72,7 @@ export const NodeForm: NodeFormType = ({
   btnProps = {},
   btnLeftAdornment,
   addAsHost = false,
+  isNew = false,
   nodeSettings,
 }) => {
   const { t } = useTranslation();
@@ -105,11 +107,27 @@ export const NodeForm: NodeFormType = ({
   // ботов в карточке ноды не было — переиспользуем эндпоинт /bots, тот же,
   // что HostsDialog уже тянет для вкладки «По ботам».
   const [bots, setBots] = useState<Bot[]>([]);
+  const [botsLoaded, setBotsLoaded] = useState(false);
   useEffect(() => {
     fetch<Bot[]>("/bots")
-      .then(setBots)
+      .then((items) => {
+        setBots(items);
+        setBotsLoaded(true);
+      })
       .catch(() => setBots([]));
   }, []);
+
+  useEffect(() => {
+    if (
+      isNew &&
+      !form.formState.isDirty &&
+      botsLoaded &&
+      bots.length === 1 &&
+      form.getValues("owner_bot_id") == null
+    ) {
+      form.setValue("owner_bot_id", bots[0].id);
+    }
+  }, [bots, botsLoaded, form, form.formState.isDirty, isNew]);
 
   const certUrl = useMemo(() => {
     if (!nodeSettings?.certificate) return null;
@@ -324,26 +342,34 @@ export const NodeForm: NodeFormType = ({
         </FormControl>
         <FormControl py={1}>
           <FormLabel>{t("nodes.ownerBotId")}</FormLabel>
-          <Controller
-            name="owner_bot_id"
-            control={form.control}
-            render={({ field }) => (
-              <Select
-                size="sm"
-                value={field.value ?? ""}
-                onChange={(e) =>
-                  field.onChange(e.target.value === "" ? null : Number(e.target.value))
-                }
-              >
-                <option value="">{t("nodes.ownerBotIdOurs")}</option>
-                {bots.map((bot) => (
-                  <option key={bot.id} value={bot.id}>
-                    {bot.username}
-                  </option>
-                ))}
-              </Select>
-            )}
-          />
+          <Tooltip
+            label={t("botSettings.createBotToSelect")}
+            isDisabled={!botsLoaded || bots.length > 0}
+          >
+            <Box>
+              <Controller
+                name="owner_bot_id"
+                control={form.control}
+                render={({ field }) => (
+                  <Select
+                    size="sm"
+                    isDisabled={botsLoaded && bots.length === 0}
+                    value={field.value ?? ""}
+                    onChange={(e) =>
+                      field.onChange(e.target.value === "" ? null : Number(e.target.value))
+                    }
+                  >
+                    <option value="">{t("nodes.ownerBotIdOurs")}</option>
+                    {bots.map((bot) => (
+                      <option key={bot.id} value={bot.id}>
+                        {bot.username}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              />
+            </Box>
+          </Tooltip>
         </FormControl>
         {inboundTags.length > 0 && (
           <FormControl py={1}>
@@ -408,72 +434,95 @@ export const NodeForm: NodeFormType = ({
             </Text>
             <VStack align="stretch" spacing={2}>
               {routeFields.map((rf, idx) => (
-                <HStack key={rf.id} spacing={2}>
-                  <Controller
-                    name={`cascade_routes.${idx}.entry_inbound_tag`}
-                    control={form.control}
-                    render={({ field }) => (
-                      <Select
-                        size="sm"
-                        placeholder={t("nodes.inbounds")}
-                        {...field}
-                      >
-                        {inboundTags.map((tag) => (
-                          <option key={tag} value={tag}>
-                            {tag}
-                          </option>
-                        ))}
-                      </Select>
-                    )}
-                  />
-                  <Controller
-                    name={`cascade_routes.${idx}.exit_node_id`}
-                    control={form.control}
-                    render={({ field }) => (
-                      <Select
-                        size="sm"
-                        placeholder={t("nodes.roleExit")}
-                        value={field.value ?? ""}
-                        onChange={(e) => field.onChange(Number(e.target.value))}
-                      >
-                        {exitNodes.map((n) => (
-                          <option key={n.id} value={n.id as number}>
-                            {n.name}
-                          </option>
-                        ))}
-                      </Select>
-                    )}
-                  />
-                  <Controller
-                    name={`cascade_routes.${idx}.cascade_inbound_tag`}
-                    control={form.control}
-                    render={({ field }) => {
-                      const selectedExitId = form.watch(
-                        `cascade_routes.${idx}.exit_node_id`
-                      );
-                      const exitNode = exitNodes.find(
-                        (n) => n.id === Number(selectedExitId)
-                      );
-                      const exitInbounds = exitNode?.inbounds ?? inboundTags;
-                      return (
+                <VStack key={rf.id} align="stretch" spacing={2}>
+                  <HStack spacing={2}>
+                    <Controller
+                      name={`cascade_routes.${idx}.entry_inbound_tag`}
+                      control={form.control}
+                      render={({ field }) => (
                         <Select
                           size="sm"
-                          placeholder={t("nodes.cascadeInbound")}
+                          placeholder={t("nodes.inbounds")}
                           {...field}
                         >
-                          {exitInbounds.map((tag) => (
+                          {inboundTags.map((tag) => (
                             <option key={tag} value={tag}>
                               {tag}
                             </option>
                           ))}
                         </Select>
-                      );
-                    }}
+                      )}
+                    />
+                    <Controller
+                      name={`cascade_routes.${idx}.exit_node_id`}
+                      control={form.control}
+                      render={({ field }) => (
+                        <Select
+                          size="sm"
+                          placeholder={t("nodes.roleExit")}
+                          value={field.value ?? ""}
+                          onChange={(e) => field.onChange(Number(e.target.value))}
+                        >
+                          {exitNodes
+                            .filter((n) => !n.deletion_pending || n.id === field.value)
+                            .map((n) => (
+                              <option
+                                key={n.id}
+                                value={n.id as number}
+                                disabled={n.deletion_pending}
+                              >
+                                {n.name}
+                                {n.deletion_pending ? ` (${t("nodes.deleting")})` : ""}
+                              </option>
+                            ))}
+                        </Select>
+                      )}
+                    />
+                    <Controller
+                      name={`cascade_routes.${idx}.cascade_inbound_tag`}
+                      control={form.control}
+                      render={({ field }) => {
+                        const selectedExitId = form.watch(
+                          `cascade_routes.${idx}.exit_node_id`
+                        );
+                        const exitNode = exitNodes.find(
+                          (n) => n.id === Number(selectedExitId)
+                        );
+                        const exitInbounds = exitNode?.inbounds ?? inboundTags;
+                        return (
+                          <Select
+                            size="sm"
+                            placeholder={t("nodes.cascadeInbound")}
+                            {...field}
+                          >
+                            {exitInbounds.map((tag) => (
+                              <option key={tag} value={tag}>
+                                {tag}
+                              </option>
+                            ))}
+                          </Select>
+                        );
+                      }}
+                    />
+                    <Button size="sm" onClick={() => removeRoute(idx)}>
+                      ✕
+                    </Button>
+                  </HStack>
+                  <Controller
+                    name={`cascade_routes.${idx}.exit_address`}
+                    control={form.control}
+                    render={({ field, fieldState }) => (
+                      <CustomInput
+                        {...field}
+                        value={field.value ?? ""}
+                        size="sm"
+                        aria-label={t("nodes.cascadeExitAddress")}
+                        placeholder={t("nodes.cascadeExitAddressPlaceholder")}
+                        error={fieldState.error ? t("nodes.invalidCascadeExitAddress") : undefined}
+                      />
+                    )}
                   />
-                  <Button size="sm" onClick={() => removeRoute(idx)}>
-                    ✕
-                  </Button>
-                </HStack>
+                </VStack>
               ))}
               <Button
                 size="sm"
@@ -483,6 +532,7 @@ export const NodeForm: NodeFormType = ({
                     entry_inbound_tag: "",
                     exit_node_id: 0,
                     cascade_inbound_tag: "",
+                    exit_address: "",
                   })
                 }
               >

@@ -9,10 +9,14 @@ class ManagedPushRequest(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
     version: str = ""
     source: str = ""
+    access_token: str | None = None
+    rotation_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ManagedBotSettingsPayload(BaseModel):
     username: str = Field(min_length=1, max_length=64)
+    # Non-secret identity metadata is part of every push, including queue retries.
+    external_bot: bool = False
     title: str | None = Field(None, max_length=128)
     bot_url: str
     web_url: str
@@ -27,6 +31,8 @@ class ManagedBotSettingsPayload(BaseModel):
     # Панель владеет заголовком. Поле остаётся в схеме: бот ещё шлёт public_name,
     # и extra=forbid иначе роняет весь синк. Значение не применяется.
     sub_profile_title: str | None = None
+    # Интервал обновления профиля принадлежит панели. Оставляем поле для
+    # совместимости со старыми отправителями, но не применяем.
     sub_update_interval: str | None = None
     bs_extra_reset_pool_on_prolong: bool | None = None
     # Панель владеет жёсткой заглушкой. Поле остаётся в схеме: старый бот ещё шлёт его,

@@ -31,6 +31,25 @@ def node_has_inbound(node_inbound_tags: Collection[str] | None, inbound_tag: str
     return not node_inbound_tags or inbound_tag in node_inbound_tags
 
 
+def node_uses_inbound(node, inbound_tag: str) -> bool:
+    """Входит ли тег в фактически запущенный конфиг ноды.
+
+    Cascade-преобразование может исключить разрешённый inbound, поэтому одного
+    списка назначений недостаточно для выбора узкого рестарта.
+    """
+    return inbound_tag not in getattr(node, "excluded_inbound_tags", ()) and node_has_inbound(
+        getattr(node, "inbound_tags", None), inbound_tag
+    )
+
+
+def node_has_local_connection(node) -> bool:
+    """Проверить известное локальное состояние транспорта без сетевого ping."""
+    if hasattr(node, "_session_id"):
+        return bool(node._session_id)
+    connection = getattr(node, "connection", None)
+    return connection is not None and not connection.closed
+
+
 def node_signature(
     node_inbound_tags: Iterable[str] | None,
     cascade_kwargs: dict,
@@ -49,6 +68,20 @@ def node_signature(
     )
 
 
+def restrict_inbounds(cfg, denied):
+    if not denied:
+        return cfg
+    import copy
+
+    cfg = copy.deepcopy(cfg)
+    for inbound in cfg["inbounds"]:
+        ids = {str(uid) for uid in denied.get(inbound.get("tag"), ())}
+        settings = inbound.get("settings", {})
+        if ids and "clients" in settings:
+            settings["clients"] = [c for c in settings["clients"] if c.get("email", "").partition(".")[0] not in ids]
+    return cfg
+
+
 def build_node_config_json(
     base_config,
     node_inbound_tags: Iterable[str] | None,
@@ -56,10 +89,19 @@ def build_node_config_json(
     blocked_user_ids: Iterable[int] | None,
 ) -> str:
     """Собрать конфиг под ноду и сериализовать в JSON (без кэша)."""
+    cascade_kwargs = dict(cascade_kwargs or {})
+    denied = cascade_kwargs.pop("torrent_denied", {})
+    revision = cascade_kwargs.pop("torrent_revision", None)
+    generation = cascade_kwargs.pop("torrent_generation", None)
     cfg = strip_blocked_clients(
         cascade_config(apply_inbound_filter(base_config, node_inbound_tags), **(cascade_kwargs or {})),
         blocked_user_ids,
     )
+    cfg = restrict_inbounds(cfg, denied)
+    if generation:
+        cfg = cfg.copy()
+        cfg["torrentGeneration"] = generation
+        cfg["torrentRevision"] = revision
     return cfg.to_json()
 
 

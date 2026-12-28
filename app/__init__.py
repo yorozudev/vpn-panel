@@ -6,12 +6,11 @@ from uuid import uuid4
 
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import FastAPI, Request, status
+from fastapi import Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.utils.request_context import (
@@ -19,15 +18,18 @@ from app.utils.request_context import (
     request_id_var,
     request_method_var,
     request_path_template_var,
+    request_scope_var,
 )
+from app.utils.subscription_noindex import SubscriptionNoindexApp
 from config import ALLOWED_ORIGINS, DOCS, XRAY_SUBSCRIPTION_PATH
 
 __version__ = "0.8.4"
 
-app = FastAPI(
+app = SubscriptionNoindexApp(
     title="MarzbanAPI",
     description="Unified GUI Censorship Resistant Solution Powered by Xray",
     version=__version__,
+    generate_unique_id_function=lambda route: route.name,
     docs_url="/docs" if DOCS else None,
     redoc_url="/redoc" if DOCS else None,
 )
@@ -79,6 +81,7 @@ async def log_exceptions_middleware(request: Request, call_next):
     token_method = request_method_var.set(getattr(request, "method", None))
     token_path = request_path_template_var.set(path_template)
     token_handler = request_handler_var.set(handler)
+    token_scope = request_scope_var.set(request.scope)
 
     # Only log start/end for /api/user* to reduce noise
     should_trace = False
@@ -152,6 +155,7 @@ async def log_exceptions_middleware(request: Request, call_next):
             request_method_var.reset(token_method)
             request_path_template_var.reset(token_path)
             request_handler_var.reset(token_handler)
+            request_scope_var.reset(token_scope)
         except Exception:
             pass
 
@@ -207,19 +211,14 @@ from app.utils.node_metrics import register as _register_node_metrics  # noqa: E
 
 _register_node_metrics()
 
+from app.utils.operation_metrics import register as _register_operation_metrics
+
+_register_operation_metrics()
+
 from app import dashboard, jobs, routers, telegram  # noqa
 from app.routers import api_router  # noqa
 
 app.include_router(api_router)
-
-
-def use_route_names_as_operation_ids(app: FastAPI) -> None:
-    for route in app.routes:
-        if isinstance(route, APIRoute):
-            route.operation_id = route.name
-
-
-use_route_names_as_operation_ids(app)
 
 
 def _setup_file_logging() -> None:
@@ -265,7 +264,7 @@ scheduler.add_listener(_scheduler_job_listener, EVENT_JOB_ERROR | EVENT_JOB_MISS
 def on_startup():
     from app.routers.subscription import subscription_path_taken
 
-    if subscription_path_taken(app.routes):
+    if subscription_path_taken(app.routes, XRAY_SUBSCRIPTION_PATH):
         raise ValueError(f"you can't use /{XRAY_SUBSCRIPTION_PATH}/ as subscription path it reserved for {app.title}")
     _setup_file_logging()
     scheduler.start()
@@ -283,7 +282,13 @@ def on_shutdown():
 def validation_exception_handler(request: Request, exc: RequestValidationError):
     details = {}
     for error in exc.errors():
-        details[error["loc"][-1]] = error.get("msg")
+        location = error["loc"]
+        if tuple(location[:2]) == ("body", "cascade_routes") and location[-1] == "exit_address":
+            # React Hook Form needs the row index to attach an error to this field.
+            field = ".".join(map(str, location[1:]))
+        else:
+            field = location[-1]
+        details[field] = error.get("msg")
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content=jsonable_encoder({"detail": details}),

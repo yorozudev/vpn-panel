@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import importlib
 import importlib.util
 import json
 import pathlib
@@ -24,6 +25,7 @@ import pytest
 import config as panel_config
 
 _ROOT = pathlib.Path(__file__).parent.parent
+_original_lightweight_modules = {name: sys.modules.get(name) for name in ("app.utils.system", "app.templates.filters")}
 
 
 def _stub_module(name: str, attrs: dict) -> types.ModuleType:
@@ -98,7 +100,11 @@ for _name, _cls in {
 }.items():
     setattr(_subscription_pkg, _name, _cls)
 
-from app.subscription import share  # noqa: E402
+# DB-тесты при collection иногда оставляют временный `app.subscription.share`
+# без process_inbounds_and_tags. Этому файлу нужен настоящий модуль.
+if not hasattr(sys.modules.get("app.subscription.share"), "process_inbounds_and_tags"):
+    sys.modules.pop("app.subscription.share", None)
+share = importlib.import_module("app.subscription.share")
 
 BS_TAG = "VLESS_TCP"
 BS_NODE_ID = 7
@@ -242,6 +248,78 @@ def _xhttp_inbound(extra: dict) -> dict:
     return {**_inbound(), "network": "xhttp", "xhttp_extra": extra}
 
 
+def test_information_placeholder_keeps_remark_and_uses_dead_endpoint(xray_stub):
+    host = _host("real.example", remark="⬇️ Информация ⬇️")
+    host["is_placeholder"] = True
+    xray_stub([host])
+    conf = _FakeConf()
+
+    _render(conf, BsContext.empty())
+
+    assert len(conf.calls) == 1
+    call = conf.calls[0]
+    assert call["remark"] == "⬇️ Информация ⬇️"
+    assert call["address"] == "198.18.0.1"
+    assert call["inbound"]["protocol"] == "vless"
+    assert call["inbound"]["port"] == 443
+
+
+@pytest.mark.parametrize(
+    "conf_factory",
+    [
+        V2rayShareLink,
+        V2rayJsonConfig,
+        ClashConfiguration,
+        ClashMetaConfiguration,
+        SingBoxConfiguration,
+    ],
+    ids=["v2ray", "v2ray_json", "clash", "clash_meta", "singbox"],
+)
+def test_information_placeholder_renders_in_supported_formats(xray_stub, conf_factory):
+    host = _host(remark="Information")
+    host["is_placeholder"] = True
+    xray_stub([host])
+
+    rendered = _render(conf_factory(), BsContext.empty())
+
+    assert "Information" in str(rendered)
+
+
+@pytest.mark.parametrize("placeholder_first", [True, False])
+def test_information_placeholder_preserves_outline_endpoint_in_both_orders(xray_stub, placeholder_first):
+    inbound = {**_inbound(), "protocol": "shadowsocks", "port": 8388}
+    placeholder = _host(remark="Information", order=0 if placeholder_first else 1)
+    placeholder["is_placeholder"] = True
+    working = _host("working.example", remark="Working", order=1 if placeholder_first else 0)
+    working["port"] = 8388
+    xray_stub([placeholder, working], inbound=inbound)
+
+    class OutlineSettings:
+        def model_dump(self):
+            return {"password": "working-secret", "method": "aes-256-gcm"}
+
+    class OutlineProtocol:
+        name = "shadowsocks"
+
+    protocol = OutlineProtocol()
+    rendered = share.process_inbounds_and_tags(
+        inbounds={protocol: [BS_TAG]},
+        proxies={protocol: OutlineSettings()},
+        format_variables=defaultdict(lambda: "<missing>", {"USERNAME": "u1", "BOT_USERNAME": "probe-bot"}),
+        conf=OutlineConfiguration(),
+        bs=BsContext.empty(),
+        stub=ZERO_STUB,
+    )
+
+    assert json.loads(rendered) == {
+        "method": "aes-256-gcm",
+        "password": "working-secret",
+        "server": "working.example",
+        "server_port": 8388,
+        "tag": "Working",
+    }
+
+
 def test_host_finalmask_reaches_subscription_inbound(xray_stub):
     mask = {
         "tcp": [
@@ -280,6 +358,57 @@ def test_host_without_xhttp_extra_falls_back_to_inbound_extra(xray_stub):
     _render(conf, BsContext.empty())
 
     assert conf.calls[0]["inbound"]["xhttp_extra"] == {"scMaxConcurrentPosts": 10}
+
+
+# NPVPN-2657: ключ VLESS Encryption из инбаунда доходит до клиента по всему пути подписки.
+_ENC_KEY = "mlkem768x25519plus.native.0rtt.client-key"
+
+
+def _enc_inbound() -> dict:
+    return {**_inbound(), "encryption": _ENC_KEY}
+
+
+def test_vless_encryption_reaches_share_link(xray_stub):
+    xray_stub([_host("x.example.com", node_ids=[42])], inbound=_enc_inbound())
+
+    links = [link for link in _render(V2rayShareLink(), BsContext.empty()) if link.startswith("vless://")]
+    assert len(links) == 1
+    query = urllib.parse.parse_qs(links[0].split("?", 1)[1].split("#", 1)[0])
+    assert query["encryption"] == [_ENC_KEY]
+
+
+@pytest.mark.parametrize("inbound, expected", [(_enc_inbound, _ENC_KEY), (_inbound, "none")], ids=["key", "none"])
+def test_vless_encryption_reaches_json_outbound(xray_stub, inbound, expected):
+    xray_stub([_host("x.example.com", node_ids=[42])], inbound=inbound())
+
+    rendered = json.loads(_render(V2rayJsonConfig(), BsContext.empty()))
+
+    users = [
+        user
+        for config in rendered
+        for outbound in config["outbounds"]
+        if outbound.get("protocol") == "vless"
+        for vnext in outbound["settings"]["vnext"]
+        for user in vnext["users"]
+    ]
+    assert users and all(user["encryption"] == expected for user in users)
+
+
+@pytest.mark.parametrize(
+    "conf_factory",
+    [ClashMetaConfiguration, SingBoxConfiguration],
+    ids=["clash_meta", "singbox"],
+)
+def test_vless_encryption_host_skipped_where_key_is_not_passed(xray_stub, conf_factory):
+    """Без ключа сервер не пустит клиента: формат, куда ключ не передаём, такой хост не получает.
+
+    Обычный Clash VLESS не умеет вовсе (ClashConfiguration.add), ему пропуск не нужен.
+    """
+    xray_stub([_host("x.example.com", node_ids=[42])], inbound=_enc_inbound())
+    assert "x.example.com" not in str(_render(conf_factory(), BsContext.empty()))
+
+    xray_stub([_host("x.example.com", node_ids=[42])], inbound=_inbound())
+    assert "x.example.com" in str(_render(conf_factory(), BsContext.empty()))
 
 
 def _blocked_ctx() -> BsContext:
@@ -624,11 +753,18 @@ def test_is_bs_host_renders_without_error_in_real_non_v2ray_formats(xray_stub, c
 _fake_crud = types.SimpleNamespace(
     get_blocked_bs_node_ids=lambda db, user_id: set(db["blocked"]),
 )
+_original_db = sys.modules.get("app.db")
+_original_db_models = sys.modules.get("app.db.models")
 _stub_module("app.db", {"Session": dict, "crud": _fake_crud})
 _stub_module("app.db.models", {"User": types.SimpleNamespace})
 
 from app.subscription import bs_context_builder  # noqa: E402
 from app.subscription.bs_context_builder import build_bs_context  # noqa: E402
+
+if _original_db is None:
+    sys.modules.pop("app.db", None)
+if _original_db_models is None:
+    sys.modules.pop("app.db.models", None)
 
 BS_SETTINGS = {"sub_bs_limit_server_text": ["Лимит БС исчерпан"]}
 
@@ -947,3 +1083,38 @@ def test_managed_strategy_with_empty_legacy_pool_does_not_break_subscription(xra
     conf = _v2ray_json_conf()
     _render(conf, BsContext.empty())
     assert "working.example" in _proxy_addresses(conf.config[-1])
+
+
+# app.templates остаётся лёгким Jinja-рендером: test_v2ray_extra при collection
+# создаёт в sys.modules заглушку с render_template=None, и её восстановление
+# ломает последующие тесты сервисов шаблонов. Остальные заглушки восстанавливаем.
+for _module_name, _original_module in _original_lightweight_modules.items():
+    if _original_module is None:
+        sys.modules.pop(_module_name, None)
+    else:
+        sys.modules[_module_name] = _original_module
+
+
+def test_legacy_user_render_keeps_old_location_without_exposing_it_to_external_bot(xray_stub, monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "app.models.user", types.SimpleNamespace(UserStatus=types.SimpleNamespace(on_hold="on_hold"))
+    )
+    host = _host("legacy.example", remark="Legacy")
+    host["legacy_panel_access"] = True
+    host["bot_usernames"] = []
+    xray_stub([host])
+    monkeypatch.setattr(share.xray, "panel_bot_count", 2, raising=False)
+    protocol = _Protocol()
+
+    def render(bot_username, legacy):
+        variables = share.setup_format_variables(
+            {"username": "user", "bot_username": bot_username, "legacy_panel_access": legacy, "used_traffic": 0}
+        )
+        conf = _FakeConf()
+        share.process_inbounds_and_tags(
+            inbounds={protocol: [BS_TAG]}, proxies={protocol: _ProxySettings()}, format_variables=variables, conf=conf
+        )
+        return conf.calls
+
+    assert len(render(None, True)) == 1
+    assert not render("outside_bot", False)

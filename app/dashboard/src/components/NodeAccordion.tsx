@@ -8,6 +8,7 @@ import {
   HStack,
   Text,
   VStack,
+  useToast,
 } from "@chakra-ui/react";
 import { FetchNodesQueryKey, NodeType, useNodes } from "contexts/NodesContext";
 import { FC, memo } from "react";
@@ -15,9 +16,14 @@ import { useTranslation } from "react-i18next";
 import { useMutation, useQueryClient } from "react-query";
 import "slick-carousel/slick/slick-theme.css";
 import "slick-carousel/slick/slick.css";
-import { Status } from "types/User";
+import { generateErrorMessage } from "utils/toastHandler";
+import { Status, UserApi } from "types/User";
+import { useLoaderData } from "react-router-dom";
 import { ReloadIcon } from "./Filters";
 import { NodeModalStatusBadge } from "./NodeModalStatusBadge";
+import { ManagedInboundRoutes } from "./ManagedInboundRoutes";
+import { HaproxyPilotRoute } from "./HaproxyPilotRoute";
+import { NodeHosts } from "./NodeHosts";
 import { NodeAccordionForm } from "./NodeAccordionForm";
 import { ChevronDownIcon } from "@heroicons/react/24/outline";
 
@@ -35,7 +41,9 @@ export const NodeAccordion: FC<AccordionInboundType> = memo(
   ({ onToggle, node, isOpen, nodeSettings }) => {
     const { reconnectNode, setDeletingNode } = useNodes();
     const { t } = useTranslation();
+    const admin = useLoaderData() as UserApi;
     const queryClient = useQueryClient();
+    const toast = useToast();
     const handleDeleteNode = () => setDeletingNode(node);
 
     const { isLoading: isReconnecting, mutate: reconnect } = useMutation(
@@ -43,6 +51,9 @@ export const NodeAccordion: FC<AccordionInboundType> = memo(
       {
         onSuccess: () => {
           queryClient.invalidateQueries(FetchNodesQueryKey);
+        },
+        onError: (error) => {
+          generateErrorMessage(error, toast);
         },
       }
     );
@@ -64,6 +75,7 @@ export const NodeAccordion: FC<AccordionInboundType> = memo(
       >
         <Button
           variant="ghost"
+          aria-expanded={isOpen}
           w="full"
           justifyContent="space-between"
           onClick={() => onToggle(node.id!)}
@@ -112,8 +124,12 @@ export const NodeAccordion: FC<AccordionInboundType> = memo(
                   </Text>
                 </Badge>
               )}
-              {node.status && (
-                <NodeModalStatusBadge status={nodeStatus} compact />
+              {node.deletion_pending ? (
+                <Badge colorScheme={node.message ? "red" : "orange"}>
+                  {t(node.message ? "nodes.deletionFailed" : "nodes.deleting")}
+                </Badge>
+              ) : (
+                node.status && <NodeModalStatusBadge status={nodeStatus} compact />
               )}
             </HStack>
           </HStack>
@@ -128,31 +144,34 @@ export const NodeAccordion: FC<AccordionInboundType> = memo(
         <Collapse in={isOpen} animateOpacity>
           <Box px={2} pb={2}>
             <VStack pb={3} alignItems="flex-start">
-              {nodeStatus === "error" && (
+              {node.message && (
                 <Alert status="error" size="xs">
-                  <Box>
-                    <HStack w="full">
-                      <AlertIcon w={4} />
-                      <Text marginInlineEnd={0}>{node.message}</Text>
-                    </HStack>
-                    <HStack justifyContent="flex-end" w="full">
-                      <Button
-                        size="sm"
-                        aria-label="reconnect node"
-                        leftIcon={<ReloadIcon />}
-                        onClick={() => reconnect()}
-                        disabled={isReconnecting}
-                      >
-                        {isReconnecting
-                          ? t("nodes.reconnecting")
-                          : t("nodes.reconnect")}
-                      </Button>
-                    </HStack>
-                  </Box>
+                  <AlertIcon w={4} />
+                  <Text>{node.deletion_pending ? t("nodes.deletionRetry") : node.message}</Text>
                 </Alert>
               )}
+              {!node.deletion_pending && (node.status === "error" || node.status === "connecting") && (
+                <Button
+                  size="sm"
+                  leftIcon={<ReloadIcon />}
+                  onClick={() => reconnect()}
+                  isLoading={isReconnecting}
+                  loadingText={t("nodes.reconnecting")}
+                >
+                  {t("nodes.reconnect")}
+                </Button>
+              )}
             </VStack>
-            {isOpen && (
+            {isOpen && admin.is_sudo && node.id != null && (
+              <>
+                {!node.deletion_pending && (
+                  <ManagedInboundRoutes key={JSON.stringify([admin.username, node.id])} nodeId={node.id} operator={admin.username} />
+                )}
+                <NodeHosts nodeId={node.id} operator={admin.username} />
+                {!node.deletion_pending && <HaproxyPilotRoute nodeId={node.id} operator={admin.username} />}
+              </>
+            )}
+            {isOpen && !node.deletion_pending && (
               <NodeAccordionForm
                 node={node}
                 nodeSettings={nodeSettings}

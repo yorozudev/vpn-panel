@@ -45,14 +45,16 @@ from app.services.address_history import (
     PinCreate,
     PinnableHost,
     PinResponse,
+    TunnelTarget,
+    UnavailablePinTargets,
     list_pinnable_hosts,
     reconstruct_range,
+    validate_pin_targets,
 )
 from app.subscription.address_context_builder import _EPOCH_ORIGIN, day_index
 from app.subscription.bot_settings import resolve_bot_settings
 from app.utils import report, responses
 from app.utils.request_context import request_id_var
-from app.xray.host_addresses import addresses_from_nodes, resolve_host_node_ids
 from config import SYNC_INBOUNDS_DB_CHUNK_SIZE, SYNC_INBOUNDS_MAX_CONCURRENCY
 
 router = APIRouter(tags=["User"], prefix="/api", responses={401: responses._401})
@@ -174,6 +176,7 @@ def add_user(
     Add a new user
 
     - **username**: 3 to 32 characters, can include a-z, 0-9, and underscores.
+    - **created_at**: Optional registration datetime in UTC. An offset is converted to UTC. A future value is rejected, because the issued link would never open.
     - **status**: User's status, defaults to `active`. Special rules if `on_hold`.
     - **expire**: UTC timestamp for account expiration. Use `0` for unlimited.
     - **data_limit**: Max data usage in bytes (e.g., `1073741824` for 1GB). `0` means unlimited.
@@ -273,13 +276,12 @@ def add_user_device(
     db: Session = Depends(get_db),
 ):
     hard_mode = bool(resolve_bot_settings(cast(DBUser, dbuser)).get("sub_device_limit_hard_mode"))
-    if hard_mode and dbuser.device_limit and crud.count_user_devices(db, dbuser) >= dbuser.device_limit:
-        raise HTTPException(status_code=403, detail="Device limit reached")
     try:
-        dbdevice = crud.create_user_device(db, dbuser, device)
-    except IntegrityError:
-        raise HTTPException(status_code=409, detail="Device already exists")
-    return dbdevice
+        return crud.create_user_device(db, dbuser, device, hard_mode=hard_mode)
+    except crud.UserDeviceLimitReachedError as error:
+        raise HTTPException(status_code=403, detail="Device limit reached") from error
+    except crud.UserDeviceAlreadyExistsError as error:
+        raise HTTPException(status_code=409, detail="Device already exists") from error
 
 
 @router.put(
@@ -318,8 +320,10 @@ def delete_user_device(
     dbdevice = crud.get_user_device(db, dbuser, device_id)
     if not dbdevice:
         raise HTTPException(status_code=404, detail="Device not found")
-    xray.operations.remove_device(dbuser, dbdevice)
-    crud.delete_user_device(db, dbdevice)
+    operations = getattr(xray, "operations", None)
+    if operations is not None:
+        operations.remove_device(dbuser, dbdevice)
+    crud.unlink_user_device(db, dbdevice)
     return {"detail": "Device successfully deleted"}
 
 
@@ -422,7 +426,8 @@ def remove_user(
         )
     bg.add_task(xray.operations.remove_user, dbuser=dbuser)
 
-    bg.add_task(report.user_deleted, username=dbuser.username, user_admin=Admin.model_validate(dbuser.admin), by=admin)
+    user_admin = Admin.model_validate(dbuser.admin) if dbuser.admin else None
+    bg.add_task(report.user_deleted, username=dbuser.username, user_admin=user_admin, by=admin)
 
     logger.info(f'User "{dbuser.username}" deleted')
     return {"detail": "User successfully deleted"}
@@ -507,34 +512,18 @@ def create_user_pin_endpoint(
     host = db.query(DBProxyHost).filter(DBProxyHost.id == payload.host_id).first()
     if host is None:
         raise HTTPException(status_code=404, detail="Host not found")
-    from app.services.xray_templates import composition_classifier
-
-    if composition_classifier(db)(host):
-        raise HTTPException(status_code=400, detail="Composite host: pin source hosts instead")
-    if not addresses_from_nodes(host):
-        # Легаси-хост со статическим адресом: соответствия "адрес <-> нода" нет
-        # по построению (см. AddressContext.pick), закреплять там нечего.
-        raise HTTPException(status_code=400, detail="Host has a static address, nothing to pin by node")
-
-    # resolve_host_node_ids, не host.nodes целиком (I2, NPVPN-2072): в выдачу
-    # идут только _visible_nodes хоста (app/xray/host_addresses.py) — disabled
-    # ноды туда не попадают. Пин на disabled-ноду раньше проходил валидацию,
-    # отдавал 200 и молча не работал (AddressContext.pick пересекает пин с
-    # ФАКТИЧЕСКИМ составом, где disabled-ноды тоже нет — пересечение пустое,
-    # тихий откат к автовыбору). Теперь disabled-нода просто попадает в
-    # unknown_nodes и получает внятный 400 вместо тихого no-op.
-    host_node_ids = set(resolve_host_node_ids(host))
-    unknown_nodes = [node_id for node_id in payload.node_ids if node_id not in host_node_ids]
-    if unknown_nodes:
-        raise HTTPException(status_code=400, detail=f"Nodes not attached to this host: {unknown_nodes}")
-
     db_user = cast(DBUser, dbuser)
+    try:
+        validate_pin_targets(db, db_user, payload)
+    except UnavailablePinTargets as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     now = datetime.now(UTC)
     pin = crud.create_user_node_pin(
         db,
         user_id=cast(int, db_user.id),
         host_id=payload.host_id,
         node_ids=payload.node_ids,
+        tunnel_targets=[t.model_dump() for t in payload.tunnel_targets] if payload.tunnel_targets else None,
         expires_at=now + timedelta(days=payload.ttl_days),
         created_by=admin.username,
         note=payload.note,
@@ -546,6 +535,7 @@ def create_user_pin_endpoint(
     return PinResponse(
         host_id=cast(int, pin.host_id),
         node_ids=cast("list[int]", pin.node_ids),
+        tunnel_targets=payload.tunnel_targets,
         created_at=cast(datetime, pin.created_at),
         expires_at=cast(datetime, pin.expires_at),
         created_by=cast(str, pin.created_by),
@@ -587,6 +577,7 @@ def list_user_pins_endpoint(
         PinResponse(
             host_id=cast(int, row.host_id),
             node_ids=cast("list[int]", row.node_ids),
+            tunnel_targets=[TunnelTarget.model_validate(t) for t in row.tunnel_targets] if row.tunnel_targets else None,
             created_at=cast(datetime, row.created_at),
             expires_at=cast(datetime, row.expires_at),
             created_by=cast(str, row.created_by),
@@ -723,8 +714,7 @@ def reset_users_data_usage(db: Session = Depends(get_db), admin: Admin = Depends
     """Reset all users data usage"""
     dbadmin = crud.get_admin(db, admin.username)
     crud.reset_all_users_data_usage(db=db, admin=dbadmin)
-    startup_config = xray.config.include_db_users()
-    xray.core.restart(startup_config)
+    startup_config = xray.core.restart()
     for node_id, node in list(xray.nodes.items()):
         if node.connected:
             xray.operations.restart_node(node_id, startup_config)

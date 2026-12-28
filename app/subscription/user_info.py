@@ -10,10 +10,11 @@ from app.models.user import UserResponse
 
 
 def devices_json(devices) -> str:
-    return json.dumps(
+    payload = json.dumps(
         [
             {
                 "id": device.id,
+                "status": device.status,
                 "device_model": device.device_model or "Неизвестная модель",
                 "device_os": device.device_os or "Неизвестно",
                 "ver_os": device.ver_os or "",
@@ -23,6 +24,8 @@ def devices_json(devices) -> str:
         ],
         ensure_ascii=False,
     )
+    # Device metadata is embedded in an HTML script element; keep it valid JSON.
+    return payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
 def get_user_note(user: UserResponse, note_template: str) -> str:
@@ -107,7 +110,7 @@ def resolve_device_limit_subscription_state(
     unsupported_client = False
     hard_mode = bool(bot_settings.get("sub_device_limit_hard_mode"))
     if not is_revoked and not is_expired:
-        registered, unsupported_client = crud.register_user_device(
+        registration = crud.register_subscription_device(
             db,
             dbuser,
             x_hwid,
@@ -117,11 +120,10 @@ def resolve_device_limit_subscription_state(
             user_agent,
             hard_mode=hard_mode,
             client_ip=client_ip,
+            read_only_auth=True,
         )
-        dbdevice = None
-        if registered:
-            dbdevice = crud.get_user_device_by_hwid(db, dbuser, x_hwid or crud.UNKNOWN_DEVICE_HWID)
-        within_limit = crud.is_device_within_limit(db, dbuser, dbdevice)
+        unsupported_client = registration.unsupported
+        dbdevice = crud.get_user_device_by_hwid(db, dbuser, x_hwid or crud.UNKNOWN_DEVICE_HWID)
         if (
             dbdevice is not None
             and dbdevice.hwid == crud.UNKNOWN_DEVICE_HWID
@@ -130,11 +132,15 @@ def resolve_device_limit_subscription_state(
             # После отключения legacy нельзя выдавать клиенту заведомо нерабочий
             # общий UUID. Нужен Happ/HWID либо ручной rollback администратора.
             unsupported_client = True
-        if registered and within_limit and not unsupported_client and dbdevice is not None:
+        if (
+            dbdevice is not None
+            and not registration.over_limit
+            and not registration.unsupported
+            and not unsupported_client
+        ):
             user = _apply_device_vless_credential(user, db, dbuser, dbdevice)
-        over_limit = not unsupported_client and not within_limit
-        device_limited = over_limit
-        device_limited_hard_for_gen = over_limit and hard_mode
+        device_limited = registration.over_limit
+        device_limited_hard_for_gen = registration.full_stub
     unsupported_blocks = unsupported_client
     if is_revoked or is_expired or unsupported_blocks or device_limited_hard_for_gen:
         user = get_empty_subscription_user(user)

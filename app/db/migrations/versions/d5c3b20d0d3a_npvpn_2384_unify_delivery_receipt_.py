@@ -1,10 +1,17 @@
-"""NPVPN-2384: join delivery receipts with the local BS/UUID migration head."""
+"""NPVPN-2384: unify delivery receipt migration
 
-from alembic import op  # noqa: F401
-import sqlalchemy as sa  # noqa: F401
+Revision ID: d5c3b20d0d3a
+Revises: 8dd089ab1cce, c0d1e2f3a4b5
+Create Date: 2026-11-17 19:31:41.177061
 
-revision = "d5c3b20d0d3a"
-down_revision = ("8dd089ab1cce", "c0d1e2f3a4b5")
+"""
+from alembic import op
+import sqlalchemy as sa
+
+
+# revision identifiers, used by Alembic.
+revision = 'd5c3b20d0d3a'
+down_revision = ('8dd089ab1cce', 'c0d1e2f3a4b5')
 branch_labels = None
 depends_on = None
 

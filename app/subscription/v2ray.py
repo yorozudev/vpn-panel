@@ -13,7 +13,7 @@ from app.subscription.funcs import get_grpc_gun, get_grpc_multi
 from app.templates import render_template
 from app.utils.helpers import UUIDEncoder
 from app.xray.client_configs import select_config
-from app.xray.host_balancer import apply_host_balancer, proxy_outbound_tag
+from app.xray.host_balancer import apply_host_balancer, pin_host_routes, proxy_outbound_tag
 from app.xray.host_injection import InjectionError, strip_injection_directives, validate_composed_tag_graph
 from config import (
     EXTERNAL_CONFIG,
@@ -87,6 +87,7 @@ class V2rayShareLink(str):
                 port=inbound["port"],
                 id=settings["id"],
                 flow=settings.get("flow", ""),
+                encryption=inbound.get("encryption", "none"),
                 net=net,
                 tls=inbound["tls"],
                 sni=inbound.get("sni", ""),
@@ -248,9 +249,13 @@ class V2rayShareLink(str):
         mode: str = "auto",
         heartbeatPeriod: int = 0,
         xhttp_extra: dict | None = None,
+        encryption: str = "none",
     ):
 
         payload = {"security": tls, "type": net, "headerType": type}
+        # NPVPN-2657: VLESS Encryption; при none ссылка прежняя — клиенты и так берут none.
+        if encryption and encryption != "none":
+            payload["encryption"] = encryption
         if flow and (tls in ("tls", "reality") and net in ("tcp", "raw", "kcp") and type != "http"):
             payload["flow"] = flow
 
@@ -405,6 +410,8 @@ class V2rayShareLink(str):
 
 
 class V2rayJsonConfig(str):
+    _choose = staticmethod(choice)
+
     def __new__(cls, configs=None, default_id=None):
         # str subclass: __new__ must absorb the kwargs, or str.__new__ would reject them with TypeError
         return super().__new__(cls)
@@ -477,21 +484,138 @@ class V2rayJsonConfig(str):
         )
         return [outbound, dialer] if dialer else [outbound]
 
+    @staticmethod
+    def _composed_balancing(config, balancing):
+        if balancing is not None or not (config.get("routing") or {}).get("balancers"):
+            return balancing or HostBalancing(strategy="leastPing").model_dump(mode="json")
+        return None
+
+    def add_probe_endpoint(self, remark, tag, endpoint, client_config_id, participants, balancing, *, composed=False):
+        try:
+            config = self._assemble_config(remark, [], client_config_id)
+            template_outbounds = config["outbounds"]
+            tags = [outbound["tag"] for outbound in template_outbounds if outbound.get("tag")]
+            if not isinstance(config.get("inbounds", []), list) or not isinstance(config.get("routing", {}), dict):
+                raise InjectionError("invalid_probe_template")
+            for inbound in config.get("inbounds", []):
+                if inbound.get("protocol") in {"socks", "http"}:
+                    listen = inbound.get("listen")
+                    if listen in (None, "", "0.0.0.0"):
+                        inbound["listen"] = "127.0.0.1"
+                    elif listen == "::":
+                        inbound["listen"] = "::1"
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise InjectionError("invalid_probe_template") from exc
+        template_tags = set(tags)
+        if len(tags) != len(template_tags) or participants & template_tags:
+            raise InjectionError("outbound_tag_collision")
+
+        reserved_tags = participants | template_tags
+        helper_tag = "dialer"
+        while helper_tag in reserved_tags:
+            helper_tag = f"_{helper_tag}"
+        # Keep optional transport fields stable across successive probe subscriptions.
+        builder = copy.copy(self)
+        builder._choose = min
+        outbounds = builder.build_endpoint_outbounds(endpoint, tag, helper_tag=helper_tag)
+        config["outbounds"] = outbounds + template_outbounds
+        # Mobile VPN clients need a local listener to pass application traffic to Xray.
+        if not config.get("inbounds"):
+            config["inbounds"] = [
+                {
+                    "tag": "socks",
+                    "port": 10808,
+                    "listen": "127.0.0.1",
+                    "protocol": "socks",
+                    "settings": {"udp": True, "auth": "noauth", "userLevel": 8},
+                    "sniffing": {"enabled": True, "routeOnly": False, "destOverride": ["http", "tls", "quic"]},
+                },
+                {
+                    "tag": "http",
+                    "port": 10809,
+                    "listen": "127.0.0.1",
+                    "protocol": "http",
+                    "settings": {"userLevel": 8, "allowTransparent": False},
+                    "sniffing": {"enabled": True, "routeOnly": False, "destOverride": ["http", "tls", "quic"]},
+                },
+            ]
+        try:
+            if composed:
+                balancing = self._composed_balancing(config, balancing)
+            if balancing is not None:
+                config = apply_host_balancer(config, balancing, participants=sorted(participants))
+            pin_host_routes(config, participants, tag, template_outbounds)
+            validate_composed_tag_graph(config)
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise InjectionError("invalid_probe_template") from exc
+        self.config.append(config)
+        return config
+
     def add_composed(self, remark, endpoints, client_config_id=None, balancing=None):
         outbounds = []
-        participants = [tag for tag, _ in endpoints]
+        blocked = {tag for tag, endpoint in endpoints if endpoint.denied}
+        participants = [tag for tag, _ in endpoints if tag not in blocked]
         for index, (tag, endpoint) in enumerate(endpoints):
+            if tag in blocked:
+                continue
             outbounds.extend(self.build_endpoint_outbounds(endpoint, tag, helper_tag=f"__npvpn_dialer_{index}"))
         config = self._assemble_config(remark, outbounds, client_config_id)
-        tags = [outbound.get("tag") for outbound in config["outbounds"] if outbound.get("tag")]
+        # A manual template still owns routing if its last balancer is removed below.
+        balancing = self._composed_balancing(config, balancing)
+        tags = [outbound["tag"] for outbound in config["outbounds"] if outbound.get("tag")]
+        if blocked:
+            # Do not let a prefix selector include the placeholder.
+            routing = config.get("routing") or {}
+            prefixes = set(participants)
+            for balancer in routing.get("balancers", []):
+                prefixes.update(balancer.get("selector", []))
+            deny = "__npvpn_torrent_denied"
+            reserved = set(tags) | blocked
+            # A suffix alone cannot escape a prefix selector.
+            if deny in reserved or deny.startswith(tuple(prefixes)):
+                initials = {tag[0] for tag in reserved | prefixes if tag}
+                for code in range(ord("a"), 0xD800):
+                    if chr(code) not in initials:
+                        deny = chr(code) + deny
+                        break
+                else:
+                    raise InjectionError("outbound_prefix_collision")
+            for outbound in config["outbounds"]:
+                proxy = outbound.get("proxySettings") or {}
+                if proxy.get("tag") in blocked:
+                    proxy["tag"] = deny
+                sockopt = (outbound.get("streamSettings") or {}).get("sockopt") or {}
+                if sockopt.get("dialerProxy") in blocked:
+                    sockopt["dialerProxy"] = deny
+            denied_balancers = set()
+            remaining_balancers = []
+            if balancing is None:
+                for balancer in routing.get("balancers", []):
+                    selectors = tuple(balancer.get("selector", []))
+                    if any(tag.startswith(selectors) for tag in blocked) and not any(
+                        tag.startswith(selectors) for tag in tags
+                    ):
+                        denied_balancers.add(balancer["tag"])
+                        continue
+                    if balancer.get("fallbackTag") in blocked:
+                        balancer["fallbackTag"] = deny
+                    remaining_balancers.append(balancer)
+                if denied_balancers:
+                    routing["balancers"] = remaining_balancers
+            for rule in routing.get("rules", []):
+                if rule.get("balancerTag") in denied_balancers:
+                    rule.pop("balancerTag")
+                    rule["outboundTag"] = deny
+                elif rule.get("outboundTag") in blocked:
+                    rule["outboundTag"] = deny
+            config["outbounds"].append({"tag": deny, "protocol": "blackhole"})
+            tags.append(deny)
         if len(tags) != len(set(tags)):
             raise InjectionError("outbound_tag_collision")
-        managed = balancing is not None or not (config.get("routing") or {}).get("balancers")
-        if managed:
+        if balancing is not None:
             others = set(tags) - set(participants)
             if any(other.startswith(tag) for tag in participants for other in others):
                 raise InjectionError("outbound_prefix_collision")
-            balancing = balancing or HostBalancing(strategy="leastPing").model_dump(mode="json")
             config = apply_host_balancer(config, balancing, participants=participants)
         validate_composed_tag_graph(config)
         self.config.append(config)
@@ -576,7 +700,7 @@ class V2rayJsonConfig(str):
         if host:
             wsSettings["host"] = host
         if random_user_agent:
-            wsSettings["headers"]["User-Agent"] = choice(self.user_agent_list)
+            wsSettings["headers"]["User-Agent"] = self._choose(self.user_agent_list)
         if heartbeatPeriod:
             wsSettings["heartbeatPeriod"] = heartbeatPeriod
 
@@ -592,7 +716,7 @@ class V2rayJsonConfig(str):
         if host:
             httpupgradeSettings["host"] = host
         if random_user_agent:
-            httpupgradeSettings["headers"]["User-Agent"] = choice(self.user_agent_list)
+            httpupgradeSettings["headers"]["User-Agent"] = self._choose(self.user_agent_list)
 
         return httpupgradeSettings
 
@@ -612,7 +736,7 @@ class V2rayJsonConfig(str):
         if host:
             config["host"] = host
         if random_user_agent:
-            config["headers"]["User-Agent"] = choice(self.user_agent_list)
+            config["headers"]["User-Agent"] = self._choose(self.user_agent_list)
 
         # extra хоста/инбаунда заменяет extra шаблона целиком; своих значений
         # панель не добавляет — незаданное клиент берёт из дефолтов ядра.
@@ -644,7 +768,7 @@ class V2rayJsonConfig(str):
             config["authority"] = host
 
         if random_user_agent:
-            config["user_agent"] = choice(self.grpc_user_agent_data)
+            config["user_agent"] = self._choose(self.grpc_user_agent_data)
 
         return config
 
@@ -693,7 +817,7 @@ class V2rayJsonConfig(str):
             config["header"]["request"]["headers"]["Host"] = [host]
 
         if random_user_agent:
-            config["header"]["request"]["headers"]["User-Agent"] = [choice(self.user_agent_list)]
+            config["header"]["request"]["headers"]["User-Agent"] = [self._choose(self.user_agent_list)]
 
         return config
 
@@ -713,7 +837,7 @@ class V2rayJsonConfig(str):
         else:
             config["host"] = []
         if random_user_agent:
-            config["headers"]["User-Agent"] = [choice(self.user_agent_list)]
+            config["headers"]["User-Agent"] = [self._choose(self.user_agent_list)]
 
         return config
 
@@ -793,21 +917,23 @@ class V2rayJsonConfig(str):
         }
 
     @staticmethod
-    def vless_config(address=None, port=None, id=None, flow="") -> dict:
+    def vless_config(address=None, port=None, id=None, flow="", *, network: str = "", encryption: str = "none") -> dict:
+        user = {
+            "id": id,
+            "security": "auto",
+            "encryption": encryption or "none",  # NPVPN-2657: ключ VLESS Encryption из инбаунда
+            "email": "https://gozargah.github.io/marzban/",
+            "alterId": 0,
+        }
+        # INCY expects an omitted flow instead of null in XHTTP profiles.
+        if flow is not None or network not in ("xhttp", "splithttp"):
+            user["flow"] = flow
         return {
             "vnext": [
                 {
                     "address": address,
                     "port": port,
-                    "users": [
-                        {
-                            "id": id,
-                            "security": "auto",
-                            "encryption": "none",
-                            "alterId": 0,
-                            "flow": flow,
-                        }
-                    ],
+                    "users": [user],
                 }
             ]
         }
@@ -951,7 +1077,7 @@ class V2rayJsonConfig(str):
         port = inbound["port"]
         if isinstance(port, str):
             ports = port.split(",")
-            port = int(choice(ports))
+            port = int(self._choose(ports))
 
         tls = inbound["tls"]
         headers = inbound["header_type"]
@@ -973,7 +1099,14 @@ class V2rayJsonConfig(str):
                 flow = settings.get("flow", "")
             else:
                 flow = None
-            outbound["settings"] = self.vless_config(address=address, port=port, id=settings["id"], flow=flow)
+            outbound["settings"] = self.vless_config(
+                address=address,
+                port=port,
+                id=settings["id"],
+                flow=flow,
+                network=net,
+                encryption=inbound.get("encryption", "none"),
+            )
         elif protocol == "trojan":
             outbound["settings"] = self.trojan_config(address=address, port=port, password=settings["password"])
         elif protocol == "shadowsocks":

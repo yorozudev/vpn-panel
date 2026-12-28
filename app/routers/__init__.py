@@ -6,17 +6,23 @@ from . import (
     admin,
     billing,
     bot,
+    bot_access,
     core,
+    haproxy_pilot,
     home,
     managed,
+    managed_routes,
     memory,
     node,
     settings,
     subscription,
     subscription_control,
     system,
+    torrent_block,
     user,
+    user_activity,
     user_template,
+    user_transfer,
     xray_templates,
 )
 
@@ -26,15 +32,21 @@ routers: list[APIRouter] = [
     admin.router,
     billing.router,  # type: ignore[has-type]
     bot.router,
+    bot_access.router,  # type: ignore[has-type]
     core.router,
     managed.router,  # type: ignore[has-type]
     node.router,
     settings.router,  # type: ignore[has-type]
     subscription.router,
     subscription_control.router,
+    torrent_block.router,  # type: ignore[has-type]
     system.router,
     user_template.router,
     user.router,
+    user_transfer.router,
+    user_activity.router,
+    haproxy_pilot.router,
+    managed_routes.router,
     home.router,
     xray_templates.router,  # type: ignore[has-type]
 ]

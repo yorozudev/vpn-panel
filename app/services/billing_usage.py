@@ -6,10 +6,12 @@ app.models.admin, app.utils.responses), из-за чего его нельзя �
 только SQLAlchemy — и сбор проверяется тестами без поднятия приложения.
 """
 
+from collections.abc import Sequence
 from datetime import datetime
+from time import time
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import Row, and_, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.db.models import Bot, BotBsDaily, ProxyHost, User, UserDevice, host_bot_association
@@ -50,26 +52,44 @@ def collect_bot_usage(db: Session, period_from: datetime, period_to: datetime) -
     было» и даёт счёт на меньшую сумму.
 
     Хосты и устройства — срез на сейчас, трафик — накопление за [from, to).
+
+    Выключенный на вкладке «Хосты» хост в число арендованных не входит: его
+    чинят и пользователям не отдают. Отметку аренды и привязки сбор не снимает,
+    чтобы включение после ремонта не заставляло проставлять их заново. NULL в
+    is_disabled — старые строки, хост включён.
     """
-    rented_rows = (
+    rented_rows: Sequence[Row[str, ProxyHost]] = (
         db.execute(
             select(Bot.username, ProxyHost)
             .select_from(host_bot_association)
             .join(Bot, Bot.id == host_bot_association.c.bot_id)
             .join(ProxyHost, ProxyHost.id == host_bot_association.c.host_id)
-            .where(host_bot_association.c.rented_at.isnot(None))
+            .where(
+                host_bot_association.c.rented_at.isnot(None),
+                ProxyHost.is_placeholder.is_(False),
+                ProxyHost.is_disabled.is_not(True),
+                ProxyHost.is_hidden.is_(False),
+            )
             .options(selectinload(ProxyHost.nodes), selectinload(ProxyHost.balancer_nodes))
         )
         .unique()
         .all()
     )
 
+    current_subscription = User.active_subscription_at(int(time()))
+    subscription_rows = db.execute(
+        select(Bot.username, Bot.source_bot_id, Bot.external_bot, func.count(User.id))
+        .select_from(Bot)
+        .outerjoin(User, and_(User.bot_id == Bot.id, current_subscription))
+        .group_by(Bot.username, Bot.source_bot_id, Bot.external_bot)
+    ).all()
+
     devices_rows = db.execute(
         select(Bot.username, func.count(UserDevice.id))
         .select_from(UserDevice)
         .join(User, User.id == UserDevice.user_id)
         .join(Bot, Bot.id == User.bot_id)
-        .where(UserDevice.status == "active")
+        .where(UserDevice.status == "active", current_subscription)
         .group_by(Bot.username)
     ).all()
 
@@ -95,14 +115,22 @@ def collect_bot_usage(db: Session, period_from: datetime, period_to: datetime) -
             username,
             {
                 "bot_username": username,
+                "source_bot_id": None,
+                "external_bot": False,
                 "rented_hosts": 0,
                 "rented_host_remarks": [],
                 "regular_rented_hosts": 0,
                 "bs_rented_hosts": 0,
                 "devices_active": 0,
+                "subscriptions_active": 0,
                 "bs_bytes": 0,
             },
         )
+
+    for username, source_bot_id, external_bot, count in subscription_rows:
+        row_for(username)["source_bot_id"] = source_bot_id
+        row_for(username)["external_bot"] = bool(external_bot)
+        row_for(username)["subscriptions_active"] = int(count)
 
     for username, host in rented_rows:
         row = row_for(username)

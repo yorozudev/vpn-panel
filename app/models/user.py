@@ -1,6 +1,7 @@
 import re
 from datetime import datetime
 from enum import Enum
+from typing import Annotated
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -171,6 +172,7 @@ class UserCreate(User):
     username: str
     status: UserStatusCreate = None
     bs_extra: int | None = None
+    created_at: datetime | None = None
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
@@ -336,6 +338,7 @@ class UserModify(User):
 
 class UserResponse(User):
     username: str
+    legacy_panel_access: bool = False
     status: UserStatus
     used_traffic: int
     lifetime_used_traffic: int = 0
@@ -408,6 +411,23 @@ class UserDigestEntry(BaseModel):
     username: str
     status: str
     expire: int | None = None
+
+
+class UserActivityRequest(BaseModel):
+    """Ограниченное чтение активности без полного объекта пользователя."""
+
+    usernames: list[Annotated[str, Field(min_length=1, max_length=32, pattern=r"^\S+$")]] = Field(
+        min_length=1, max_length=500
+    )
+
+
+class UserActivityResponse(BaseModel):
+    username: str
+    online_at: datetime | None
+
+
+class UsersActivityResponse(BaseModel):
+    users: list[UserActivityResponse]
 
 
 class UsersDigestResponse(BaseModel):

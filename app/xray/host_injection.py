@@ -47,6 +47,11 @@ def resolve_host_injection(host_override: dict | None, template: Mapping) -> Hos
     return value if value is not None and value.enabled else None
 
 
+def uses_only_injected_hosts(host_override: dict | None, template: Mapping) -> bool:
+    injection = resolve_host_injection(host_override, template)
+    return injection is not None and not injection.addVirtualHostAsOutbound
+
+
 def strip_injection_directives(template: dict) -> dict:
     result = deepcopy(template)
     result.pop("npvpn", None)
@@ -64,6 +69,7 @@ def select_injected_hosts(
         for host in hosts
         if host.get("id") != recipient.get("id")
         and not host.get("is_disabled")
+        and not host.get("is_placeholder")
         and (group.selectFrom == "ALL" or bool(host.get("is_hidden")) == (group.selectFrom == "HIDDEN"))
     ]
     if isinstance(group.selector, IdSelector):

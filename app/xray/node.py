@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from contextlib import contextmanager
 
 import grpc
@@ -20,6 +21,7 @@ from app.xray.config import XRayConfig
 from app.xray.node_config import inline_local_certificates
 
 logger = logging.getLogger("app.xray.node")
+_NO_PENDING_CONTROL_SESSION = object()
 from config import (
     XRAY_NODE_CERT_FETCH_TIMEOUT,
     XRAY_NODE_GRPC_READY_RETRIES,
@@ -48,6 +50,12 @@ class SANIgnoringAdaptor(HTTPAdapter):
         self.poolmanager = PoolManager(num_pools=connections, maxsize=maxsize, block=block, assert_hostname=False)
 
 
+def _check_operation(node) -> None:
+    check = vars(node).get("_operation_check")
+    if check is not None:
+        check()
+
+
 class NodeAPIError(Exception):
     def __init__(self, status_code, detail):
         self.status_code = status_code
@@ -68,6 +76,9 @@ def wait_for_grpc_ready(
     port: int,
     ssl_cert: bytes,
     ssl_target_name: str = "Gozargah",
+    *,
+    check_current: Callable[[], None] | None = None,
+    retry_wait: Callable[[float], None] | None = None,
 ) -> XRayAPI:
     retries = max(1, XRAY_NODE_GRPC_READY_RETRIES)
     timeout = max(1, XRAY_NODE_GRPC_READY_TIMEOUT)
@@ -75,6 +86,8 @@ def wait_for_grpc_ready(
     last_exc = None
 
     for attempt in range(1, retries + 1):
+        if check_current is not None:
+            check_current()
         api = XRayAPI(
             address=address,
             port=port,
@@ -83,13 +96,22 @@ def wait_for_grpc_ready(
         )
         try:
             grpc.channel_ready_future(api._channel).result(timeout=timeout)
-            return api
         except (grpc.FutureTimeoutError, grpc.FutureCancelledError, ValueError) as exc:
             last_exc = exc
             # Stop orphaned connectivity polling threads before the next attempt.
             _safe_close_grpc_channel(api._channel)
+            if check_current is not None:
+                check_current()
             if attempt < retries and retry_delay:
-                time.sleep(retry_delay)
+                (retry_wait or time.sleep)(retry_delay)
+        else:
+            try:
+                if check_current is not None:
+                    check_current()
+            except BaseException:
+                _safe_close_grpc_channel(api._channel)
+                raise
+            return api
 
     raise ConnectionError(
         f"Failed to connect to node's API after {retries} attempts "
@@ -130,7 +152,7 @@ class ReSTXRayNode:
         self.session.mount("https://", SANIgnoringAdaptor())
         self.session.cert = (self._certfile.name, self._keyfile.name)
 
-        self._session_id = None
+        self._session_id: str | None = None
         self._rest_api_url = f"https://{self.address.strip('/')}:{self.port}"
 
         self._ssl_context = ssl.create_default_context()
@@ -144,9 +166,13 @@ class ReSTXRayNode:
         self._api = None
         self._started = False
         self._grpc_lock = threading.Lock()
+        self._control_session_lock = threading.Lock()
+        self._pending_control_session = _NO_PENDING_CONTROL_SESSION
+        self._publishing_control_session = False
 
         # Реальный набор тегов инбаундов ноды; заполняется после успешного
         # start/restart (NPVPN-1779), None до первого коннекта.
+        self.excluded_inbound_tags: set[str] = set()
         self.inbound_tags: set[str] | None = None
 
     def _recreate_session(self):
@@ -193,6 +219,52 @@ class ReSTXRayNode:
         self._started = False
         if recreate_session:
             self._recreate_session()
+
+    def set_control_session_listener(self, listener: Callable[[str | None], None]) -> None:
+        self._control_session_listener = listener
+
+    def _publish_control_session(self, session_id: str | None) -> None:
+        with self._control_session_lock:
+            self._pending_control_session = session_id
+        self._retry_pending_control_session()
+
+    def _retry_pending_control_session(self) -> None:
+        listener = getattr(self, "_control_session_listener", None)
+        if listener is None:
+            return
+        with self._control_session_lock:
+            if self._publishing_control_session:
+                return
+            self._publishing_control_session = True
+
+        while True:
+            with self._control_session_lock:
+                session_id = self._pending_control_session
+                if session_id is _NO_PENDING_CONTROL_SESSION:
+                    self._publishing_control_session = False
+                    return
+            try:
+                listener(session_id)
+            except Exception:
+                logger.exception("[node.session] failed to persist control session (%s)", self._node_tag())
+                with self._control_session_lock:
+                    if self._pending_control_session is session_id:
+                        self._publishing_control_session = False
+                        return
+            else:
+                with self._control_session_lock:
+                    if self._pending_control_session is session_id:
+                        self._pending_control_session = _NO_PENDING_CONTROL_SESSION
+
+    def adopt_control_session(self, session_id: str) -> None:
+        if self._session_id or not session_id:
+            return
+        self._session_id = session_id
+
+    def release_local(self) -> None:
+        """Close local transports without remote /disconnect or database clear."""
+        self._reset_local_state(recreate_session=False, close_grpc=True)
+        self.session.close()
 
     def _refresh_http_transport(self):
         """Recreate HTTP session without dropping REST session_id / node cert."""
@@ -252,6 +324,7 @@ class ReSTXRayNode:
         return inline_local_certificates(config)
 
     def make_request(self, path: str, timeout: int, **params):
+        _check_operation(self)
         try:
             # urllib3 1.x applies the *connect* half of timeout=(connect, read) to the
             # socket while *writing* the request body, and switches to read only after
@@ -276,6 +349,7 @@ class ReSTXRayNode:
             raise NodeAPIError(0, str(e))
 
         if res.status_code == 200:
+            self._retry_pending_control_session()
             return data
         else:
             raise NodeAPIError(res.status_code, data["detail"])
@@ -336,6 +410,8 @@ class ReSTXRayNode:
             self.address,
             self.api_port,
             self._node_cert.encode(),
+            check_current=vars(self).get("_operation_check"),
+            retry_wait=vars(self).get("_operation_wait"),
         )
         with self._grpc_lock:
             self._discard_grpc_api_unlocked()
@@ -344,6 +420,8 @@ class ReSTXRayNode:
     def _ensure_control_session(self):
         """Ensure REST session for control commands without /connect on transient errors."""
         if self._session_id:
+            _check_operation(self)
+            self._ensure_peer_cert()
             try:
                 self.make_request("/ping", timeout=XRAY_NODE_REST_PING_TIMEOUT)
                 logger.debug(
@@ -367,19 +445,26 @@ class ReSTXRayNode:
         logger.debug(f"[node.session] no local session ({self._node_tag()}); calling /connect")
         self.connect()
 
-    def connect(self):
+    def fetch_peer_certificate(self) -> str:
+        _check_operation(self)
+        return fetch_server_certificate(self.address, self.port, XRAY_NODE_CERT_FETCH_TIMEOUT)
+
+    def connect(self, *, peer_certificate: str | None = None):
+        _check_operation(self)
         old = self._session_tag()
         if self._session_id:
             try:
                 self.make_request("/disconnect", timeout=XRAY_NODE_REST_DISCONNECT_TIMEOUT)
+                self._publish_control_session(None)
             except NodeAPIError:
                 pass
         self._reset_local_state()
 
         self._close_temp_file(getattr(self, "_node_certfile", None))
-        self._node_cert = fetch_server_certificate(self.address, self.port, XRAY_NODE_CERT_FETCH_TIMEOUT)
-        self._node_certfile = string_to_temp_file(self._node_cert)
-        self.session.verify = self._node_certfile.name
+        self._node_cert = peer_certificate if peer_certificate is not None else self.fetch_peer_certificate()
+        certfile = string_to_temp_file(self._node_cert)
+        self._node_certfile = certfile
+        self.session.verify = certfile.name
 
         logger.debug(
             f"[node.session] POST /connect ({self._node_tag()}, previous {old}) — "
@@ -387,36 +472,76 @@ class ReSTXRayNode:
         )
         res = self.make_request("/connect", timeout=XRAY_NODE_REST_CONNECT_TIMEOUT)
         self._session_id = res["session_id"]
+        self._publish_control_session(self._session_id)
         logger.debug(f"[node.session] /connect ok ({self._node_tag()} {self._session_tag()})")
 
     def disconnect(self):
+        remote_cleared = False
         try:
             if self._session_id:
                 logger.debug(f"[node.session] POST /disconnect ({self._node_tag()} {self._session_tag()})")
                 self.make_request("/disconnect", timeout=XRAY_NODE_REST_DISCONNECT_TIMEOUT)
+                remote_cleared = True
         except NodeAPIError:
             pass
         finally:
             self._reset_local_state(close_grpc=True)
+        if remote_cleared:
+            self._publish_control_session(None)
 
     def get_version(self):
         res = self.make_request("/", timeout=XRAY_NODE_REST_INFO_TIMEOUT)
         return res.get("core_version")
 
+    def pilot_request(self, session_id: str, path: str, *, _timeout: int = XRAY_NODE_REST_INFO_TIMEOUT, **params):
+        """Use the existing peer certificate and session without modifying Xray ownership."""
+        certfile = getattr(self, "_node_certfile", None)
+        if not session_id or self._session_id != session_id or not certfile or getattr(self, "_superseded", False):
+            raise NodeAPIError(0, "REST session unavailable")
+        try:
+            res = self.session.post(
+                self._rest_api_url + path,
+                json={"session_id": session_id, **params},
+                verify=certfile.name,
+                allow_redirects=False,
+                timeout=_timeout,
+            )
+            if res.status_code != 200:
+                raise NodeAPIError(res.status_code, res.json().get("detail", "Node rejected request"))
+            return res.json()
+        except (OSError, ValueError, requests.RequestException, AttributeError) as exc:
+            raise NodeAPIError(0, "Unable to read node response") from exc
+
+    def _ensure_peer_cert(self) -> None:
+        _check_operation(self)
+        if getattr(self, "_node_cert", None):
+            return
+        cert = self.fetch_peer_certificate()
+        self._close_temp_file(getattr(self, "_node_certfile", None))
+        certfile = string_to_temp_file(cert)
+        self._node_certfile = certfile
+        self._node_cert = cert
+        self.session.verify = certfile.name
+
     def try_restore(self) -> bool:
         """Reattach gRPC when REST session and Xray on the node are still alive.
 
         Returns True if session is valid and core is running (gRPC reattached).
-        Returns False if there is no usable session or core is down (caller may soft-start
-        or hard-connect). Raises NodeAPIError on transient transport errors so the caller
-        does not create a new session (/connect) during a network blip.
+        Returns False if there is no session or the core is down. A missing cached
+        certificate is fetched; certificate transport errors propagate with the
+        session intact so the caller does not open a new /connect session.
         """
         if not self._session_id:
             logger.debug(f"[node.restore] skip: no local session ({self._node_tag()})")
             return False
-        if not getattr(self, "_node_cert", None):
-            logger.debug(f"[node.restore] skip: no node cert cached ({self._node_tag()} {self._session_tag()})")
-            return False
+        try:
+            self._ensure_peer_cert()
+        except ConnectionError as exc:
+            logger.debug(
+                f"[node.restore] cert fetch failed ({self._node_tag()} {self._session_tag()}): "
+                f"{exc}; keep session_id, defer without /connect"
+            )
+            raise
 
         try:
             self.make_request("/ping", timeout=XRAY_NODE_REST_PING_TIMEOUT)
@@ -474,8 +599,10 @@ class ReSTXRayNode:
         logger.debug(f"[node.start] POST /start ({self._node_tag()} {self._session_tag()})")
         try:
             res = self.make_request("/start", timeout=XRAY_NODE_REST_START_TIMEOUT, config=config_json)
+            self.torrent_idle_session = None
         except NodeAPIError as exc:
             if exc.detail == "Xray is started already":
+                self.torrent_idle_session = None
                 self._started = True
                 self._setup_api()
                 logger.debug(
@@ -491,6 +618,12 @@ class ReSTXRayNode:
         logger.debug(f"[node.start] /start ok ({self._node_tag()} {self._session_tag()})")
 
         return res
+
+    def stop_owned_session(self) -> None:
+        """Stop the saved session without taking control of an unrelated server."""
+        if self._session_id:
+            self._ensure_peer_cert()
+            self.make_request("/stop", timeout=XRAY_NODE_REST_STOP_TIMEOUT)
 
     def stop(self):
         self._ensure_control_session()
@@ -514,6 +647,7 @@ class ReSTXRayNode:
         )
         res = self.make_request("/restart", timeout=XRAY_NODE_REST_RESTART_TIMEOUT, config=config_json)
 
+        self.torrent_idle_session = None
         self._started = True
         self._setup_api()
         logger.debug(f"[node.restart] /restart ok ({self._node_tag()} {self._session_tag()})")
@@ -607,10 +741,11 @@ class RPyCXRayNode:
         self._certfile = string_to_temp_file(ssl_cert)
 
         self._service = Service()
-        self._api = None
+        self._api: XRayAPI | None = None
 
         # Реальный набор тегов инбаундов ноды; заполняется после успешного
         # start/restart (NPVPN-1779), None до первого коннекта.
+        self.excluded_inbound_tags: set[str] = set()
         self.inbound_tags: set[str] | None = None
 
     def disconnect(self):
@@ -620,14 +755,30 @@ class RPyCXRayNode:
         except AttributeError:
             pass
 
-    def connect(self):
+    def release_local(self) -> None:
+        connection = getattr(self, "connection", None)
+        if connection is not None:
+            del self.connection
+            # RPyC 6 close() waits for a synchronous HANDLE_CLOSE reply.
+            # Tear down the socket locally when retiring an unreachable peer.
+            if not connection.closed:
+                connection._cleanup()
+
+    def fetch_peer_certificate(self) -> str:
+        _check_operation(self)
+        return fetch_server_certificate(self.address, self.port, XRAY_NODE_CERT_FETCH_TIMEOUT)
+
+    def connect(self, *, peer_certificate: str | None = None):
         self.disconnect()
 
         tries = 0
         while True:
+            _check_operation(self)
             tries += 1
-            self._node_cert = fetch_server_certificate(self.address, self.port, XRAY_NODE_CERT_FETCH_TIMEOUT)
+            self._node_cert = peer_certificate if peer_certificate is not None else self.fetch_peer_certificate()
+            peer_certificate = None
             self._node_certfile = string_to_temp_file(self._node_cert)
+            _check_operation(self)
             conn = rpyc.ssl_connect(
                 self.address,
                 self.port,
@@ -638,16 +789,24 @@ class RPyCXRayNode:
                 keepalive=True,
             )
             try:
+                _check_operation(self)
                 conn.ping()
+                _check_operation(self)
                 self.connection = conn
                 break
             except EOFError as exc:
+                conn.close()
+                _check_operation(self)
                 if tries <= 3:
                     continue
                 raise exc
+            except BaseException:
+                conn.close()
+                raise
 
     @property
     def connected(self):
+        _check_operation(self)
         try:
             self.connection.ping()
             return not self.connection.closed
@@ -657,6 +816,7 @@ class RPyCXRayNode:
 
     @property
     def remote(self):
+        _check_operation(self)
         if not self.connected:
             self.connect()
         return self.connection.root
@@ -682,7 +842,9 @@ class RPyCXRayNode:
             assert config is not None, "start() requires either config or config_json"
             config = self._prepare_config(config)
             config_json = config.to_json()
-        self.remote.start(config_json)
+        remote = self.remote
+        _check_operation(self)
+        remote.start(config_json)
         self.started = True
 
         # connect to API
@@ -691,6 +853,8 @@ class RPyCXRayNode:
                 self.address,
                 self.api_port,
                 self._node_cert.encode(),
+                check_current=vars(self).get("_operation_check"),
+                retry_wait=vars(self).get("_operation_wait"),
             )
         except ConnectionError:
             start_time = time.time()
@@ -710,7 +874,9 @@ class RPyCXRayNode:
             raise ConnectionError("Failed to connect to node's API")
 
     def stop(self):
-        self.remote.stop()
+        remote = self.remote
+        _check_operation(self)
+        remote.stop()
         self.started = False
         self._api = None
 
@@ -720,7 +886,16 @@ class RPyCXRayNode:
             assert config is not None, "restart() requires either config or config_json"
             config = self._prepare_config(config)
             config_json = config.to_json()
-        self.remote.restart(config_json)
+        remote = self.remote
+        _check_operation(self)
+        remote.restart(config_json)
+        self._api = wait_for_grpc_ready(
+            self.address,
+            self.api_port,
+            self._node_cert.encode(),
+            check_current=vars(self).get("_operation_check"),
+            retry_wait=vars(self).get("_operation_wait"),
+        )
         self.started = True
 
     @contextmanager
@@ -772,6 +947,7 @@ class XRayNode:
     # __new__ возвращает ReSTXRayNode/RPyCXRayNode, но для mypy это остаётся типом
     # XRayNode — атрибут/методы нужно продублировать здесь (см. те же в реализациях).
     inbound_tags: set[str] | None = None
+    excluded_inbound_tags: set[str]
     address: str
 
     # Тела не вызываются: __new__ всегда возвращает ReST/RPyC-реализацию.
@@ -783,10 +959,22 @@ class XRayNode:
     def started(self) -> bool:
         raise NotImplementedError
 
-    def connect(self) -> None:
+    def fetch_peer_certificate(self) -> str:
+        raise NotImplementedError
+
+    def connect(self, *, peer_certificate: str | None = None) -> None:
         raise NotImplementedError
 
     def disconnect(self) -> None:
+        raise NotImplementedError
+
+    def release_local(self) -> None:
+        raise NotImplementedError
+
+    def adopt_control_session(self, session_id: str) -> None:
+        raise NotImplementedError
+
+    def set_control_session_listener(self, listener: Callable[[str | None], None]) -> None:
         raise NotImplementedError
 
     def get_version(self) -> str | None:
@@ -796,6 +984,9 @@ class XRayNode:
         raise NotImplementedError
 
     def start(self, config: XRayConfig = None, *, config_json: str | None = None):
+        raise NotImplementedError
+
+    def stop(self) -> None:
         raise NotImplementedError
 
     def restart(self, config: XRayConfig = None, *, config_json: str | None = None):

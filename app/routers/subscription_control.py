@@ -170,17 +170,6 @@ def control_render(
 ) -> Response:
     request = build_original_request(payload)
     tasks = BackgroundTasks()
-    kwargs = dict(
-        request=request,
-        token=payload.token,
-        background_tasks=tasks,
-        db=db,
-        user_agent=payload.user_agent,
-        x_hwid=payload.x_hwid,
-        x_device_os=payload.x_device_os,
-        x_ver_os=payload.x_ver_os,
-        x_device_model=payload.x_device_model,
-    )
     if payload.client_type:
         response = user_subscription_with_client_type(
             request=request,
@@ -194,7 +183,17 @@ def control_render(
             x_device_model=payload.x_device_model,
         )
     else:
-        response = user_subscription(**kwargs)
+        response = user_subscription(
+            request=request,
+            token=payload.token,
+            background_tasks=tasks,
+            db=db,
+            user_agent=payload.user_agent,
+            x_hwid=payload.x_hwid,
+            x_device_os=payload.x_device_os,
+            x_ver_os=payload.x_ver_os,
+            x_device_model=payload.x_device_model,
+        )
     _run_background(response, tasks)
     return response
 

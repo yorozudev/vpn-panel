@@ -1,5 +1,6 @@
 import asyncio
 import time
+from contextlib import contextmanager
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, WebSocket
 from sqlalchemy.exc import IntegrityError
@@ -7,25 +8,42 @@ from starlette.websockets import WebSocketDisconnect
 
 from app import logger, xray
 from app.db import Session, crud, get_db
+from app.db.models import Node as DBNode
 from app.db.models import User, UserDevice
-from app.dependencies import get_dbnode, validate_dates
+from app.dependencies import get_dbnode, get_websocket_admin, validate_dates
 from app.models.admin import Admin
 from app.models.node import (
     NodeCreate,
+    NodeDeletionPendingError,
+    NodeHostInventory,
     NodeModify,
+    NodeNotFoundError,
     NodeOnlineUsersResponse,
     NodeRealtimeResponse,
     NodeResponse,
     NodeSettings,
-    NodeStatus,
     NodesUsageResponse,
 )
 from app.models.proxy import ProxyHost
+from app.services import node_lifecycle
+from app.services.node_host_memberships import get_node_host_memberships
 from app.services.node_online_users import build_online_user_list
 from app.services.node_realtime import get_node_online_identities, get_nodes_realtime
+from app.services.route_node_changes import RouteNodeConflict
 from app.utils import responses
+from app.xray.node_operations import NodeBusyError
 
 router = APIRouter(tags=["Node"], prefix="/api", responses={401: responses._401, 403: responses._403})
+
+
+@contextmanager
+def _node_conflict():
+    try:
+        yield
+    except (NodeBusyError, NodeDeletionPendingError, RouteNodeConflict) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except NodeNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Node not found") from exc
 
 
 def add_host_if_needed(new_node: NodeCreate, db: Session):
@@ -56,7 +74,8 @@ def add_node(
 ):
     """Add a new node to the database and optionally add it as a host."""
     try:
-        dbnode = crud.create_node(db, new_node)
+        with _node_conflict():
+            dbnode = crud.create_node(db, new_node)
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail=f'Node "{new_node.name}" already exists')
@@ -70,17 +89,26 @@ def add_node(
 
 @router.get("/node/{node_id}", response_model=NodeResponse)
 def get_node(
-    dbnode: NodeResponse = Depends(get_dbnode),
+    dbnode: DBNode = Depends(get_dbnode),
     _: Admin = Depends(Admin.check_sudo_admin),
 ):
     """Retrieve details of a specific node by its ID."""
     return dbnode
 
 
+@router.get("/node/{node_id}/hosts", response_model=NodeHostInventory)
+def get_node_hosts(
+    _: Admin = Depends(Admin.check_sudo_admin),
+    dbnode: DBNode = Depends(get_dbnode),
+    db: Session = Depends(get_db),
+):
+    """List the node's saved host roles and contributing composite sources."""
+    return get_node_host_memberships(db, int(dbnode.id), set(xray.config.inbounds_by_tag))
+
+
 @router.websocket("/node/{node_id}/logs")
-async def node_logs(node_id: int, websocket: WebSocket, db: Session = Depends(get_db)):
-    token = websocket.query_params.get("token") or websocket.headers.get("Authorization", "").removeprefix("Bearer ")
-    admin = Admin.get_admin(token, db)
+async def node_logs(node_id: int, websocket: WebSocket):
+    admin = await get_websocket_admin(websocket)
     if not admin:
         return await websocket.close(reason="Unauthorized", code=4401)
 
@@ -147,54 +175,46 @@ def get_nodes(db: Session = Depends(get_db), _: Admin = Depends(Admin.check_sudo
     return crud.get_nodes(db)
 
 
-@router.put("/node/{node_id}", response_model=NodeResponse)
+@router.put("/node/{node_id}", response_model=NodeResponse, responses={409: responses._409})
 def modify_node(
     modified_node: NodeModify,
     bg: BackgroundTasks,
-    dbnode: NodeResponse = Depends(get_node),
+    dbnode: DBNode = Depends(get_node),
     db: Session = Depends(get_db),
     _: Admin = Depends(Admin.check_sudo_admin),
 ):
     """Update a node's details. Only accessible to sudo admins."""
-    updated_node = crud.update_node(db, dbnode, modified_node)
-    # remove_node → remote /disconnect (stops Xray). Reattach must be HARD:
-    # new session + /restart, not soft try_restore (session already wiped).
-    xray.operations.remove_node(updated_node.id)
-    if updated_node.status != NodeStatus.disabled:
-        bg.add_task(xray.operations.connect_node, node_id=updated_node.id, force=True)
-
+    with _node_conflict():
+        node_lifecycle.modify_node(db, dbnode, modified_node, bg.add_task)
     xray.hosts.update()
     logger.info(f'Node "{dbnode.name}" modified')
     return dbnode
 
 
-@router.post("/node/{node_id}/reconnect")
+@router.post("/node/{node_id}/reconnect", responses={409: responses._409})
 def reconnect_node(
-    bg: BackgroundTasks,
-    dbnode: NodeResponse = Depends(get_node),
+    dbnode: DBNode = Depends(get_node),
+    db: Session = Depends(get_db),
     _: Admin = Depends(Admin.check_sudo_admin),
 ):
-    """Trigger a reconnection for the specified node. Only accessible to sudo admins."""
-    # Explicit nuclear reconnect: drop any in-flight soft/HARD ownership so force connect
-    # is not silently skipped while another thread holds the slot.
-    xray.operations.invalidate_connect_slot(dbnode.id)
-    bg.add_task(xray.operations.connect_node, node_id=dbnode.id, force=True)
+    """Accept a manual reconnection. Only accessible to sudo admins."""
+    with _node_conflict():
+        node_lifecycle.reconnect_node(db, int(dbnode.id))
     return {"detail": "Reconnection task scheduled"}
 
 
-@router.delete("/node/{node_id}")
+@router.delete("/node/{node_id}", responses={409: responses._409})
 def remove_node(
-    dbnode: NodeResponse = Depends(get_node),
+    dbnode: DBNode = Depends(get_node),
     db: Session = Depends(get_db),
     admin: Admin = Depends(Admin.check_sudo_admin),
 ):
-    """Delete a node and remove it from xray in the background."""
-    crud.remove_node(db, dbnode)
-    xray.operations.remove_node(dbnode.id)
-
-    xray.hosts.update()
-    logger.info(f'Node "{dbnode.name}" deleted')
-    return {}
+    """Remove a node from service and schedule its final deletion."""
+    node_name = dbnode.name
+    with _node_conflict():
+        pending = node_lifecycle.remove_node(db, dbnode)
+    logger.info('Deletion requested for node "%s"', node_name)
+    return {"deletion_pending": pending}
 
 
 @router.get("/nodes/realtime", response_model=list[NodeRealtimeResponse])

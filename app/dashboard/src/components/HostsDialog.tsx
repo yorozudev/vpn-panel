@@ -35,7 +35,9 @@ import {
   useForm,
 } from "react-hook-form";
 import { useTranslation } from "react-i18next";
+import { useQueryClient } from "react-query";
 import { fetch } from "service/http";
+import { nodeHostsQueryKey } from "service/nodeHosts";
 import { Bot } from "types/Bot";
 import { z } from "zod";
 import { clearHashParam, readHashParams } from "utils/hashParams";
@@ -58,6 +60,7 @@ import {
 } from "./hostsDialog/UnsavedChanges";
 import { HostsList } from "./hostsDialog/HostsList";
 import { AddHostForm, EMPTY_HOST } from "./hostsDialog/AddHostForm";
+import { groupHosts } from "./hostsDialog/hostPayload";
 import {
   BotHostsTab,
   BotTabFilters,
@@ -74,6 +77,7 @@ function flattenHosts(hosts: HostsDict | null | undefined) {
       ...host,
       // NPVPN-2044: id с бэкенда переносим в host_id — имя `id` в форме занято
       // ключом useFieldArray, см. комментарий в hostsDialog/schema.tsx.
+      managed_route_id: host.managed_route_id ?? null,
       host_id: typeof id === "number" ? id : undefined,
       inbound_tag,
       order: typeof host.order === "number" ? host.order : 0,
@@ -87,35 +91,6 @@ function flattenHosts(hosts: HostsDict | null | undefined) {
   return items.sort((a, b) => a.order - b.order || 0);
 }
 
-function groupHosts(
-  hosts: z.infer<typeof hostsFormSchema>["hosts"],
-  inboundTags: string[]
-): HostsDict {
-  const payload: HostsDict = Object.fromEntries(
-    inboundTags.map((tag) => [tag, [] as any[]])
-  );
-
-  hosts.forEach((host, index) => {
-    const { inbound_tag, host_id, template_injection, ...rest } = host;
-
-    if (!payload[inbound_tag]) {
-      payload[inbound_tag] = [];
-    }
-
-    const finalmaskText = rest.finalmask ?? "";
-    payload[inbound_tag].push({
-      ...rest,
-      // Назад бэкенду — под именем id; без него хост будет пересоздан.
-      ...(typeof host_id === "number" ? { id: host_id } : {}),
-      order: index,
-      xhttp_extra: rest.xhttp_extra ? JSON.parse(rest.xhttp_extra) : null,
-      finalmask: finalmaskText.trim() ? JSON.parse(finalmaskText) : null,
-    });
-  });
-
-  return payload;
-}
-
 export const HostsDialog: FC = () => {
   const { isEditingHosts, onEditingHosts, refetchUsers, inbounds } =
     useDashboard();
@@ -123,6 +98,7 @@ export const HostsDialog: FC = () => {
   const { isLoading, hosts, fetchHosts, isPostLoading, setHosts } = useHosts();
 
   const toast = useToast();
+  const queryClient = useQueryClient();
   const { t } = useTranslation();
 
   const [bots, setBots] = useState<Bot[]>([]);
@@ -171,9 +147,9 @@ export const HostsDialog: FC = () => {
     []
   );
 
-  // С одним ботом вкладка «По ботам» бессмысленна: единственного бота у хоста
-  // не выключить (пустой список = «все боты»), все переключатели заблокированы.
-  const hasBotTab = bots.length >= 2;
+  // Фильтр «По ботам» всегда доступен: при нуле ботов селектор заблокирован,
+  // при одном — единственный бот выбран автоматически.
+  const hasBotTab = true;
 
   const inboundMap = useMemo(() => {
     const map = new Map();
@@ -325,6 +301,8 @@ export const HostsDialog: FC = () => {
 
       return setHosts(payload)
         .then(() => {
+          queryClient.resetQueries(nodeHostsQueryKey);
+          void queryClient.invalidateQueries("managed-routes");
           toast({
             title: t("hostsDialog.savedSuccess"),
             status: "success",
@@ -350,7 +328,7 @@ export const HostsDialog: FC = () => {
               status: "error",
               isClosable: true,
               position: "top",
-              duration: 3000,
+              duration: 10000,
             });
           }
 
@@ -369,7 +347,7 @@ export const HostsDialog: FC = () => {
           return false;
         });
     },
-    [setHosts, toast, t, refetchUsers, onClose, inboundTags, form]
+    [setHosts, toast, t, refetchUsers, onClose, inboundTags, form, queryClient]
   );
 
   const handleFormSubmit = useCallback(
@@ -636,8 +614,9 @@ export const HostsDialog: FC = () => {
                         <Box flexShrink={0}>
                           {/* SEARCH + FILTERS. Flex с gap, а не HStack:
                               отступы HStack — margin слева, и при переносе
-                              строки первый элемент новой строки съезжал. */}
-                          <Flex mt={1} gap={2} flexWrap="wrap">
+                              строки первый элемент новой строки съезжал.
+                              p="2px": кольцо фокуса поиска не обрезается краем. */}
+                          <Flex mt={1} p="2px" gap={2} flexWrap="wrap">
                             <InputGroup flex="2" minW="180px" size="sm">
                               <InputLeftElement pointerEvents="none">
                                 <MagnifyingGlassIcon
@@ -651,6 +630,8 @@ export const HostsDialog: FC = () => {
                                   t("hostsDialog.search") ??
                                   "Search by remark or address..."
                                 }
+                                // Плейсхолдер обрезается в узком окне — полный текст при наведении.
+                                title={t("hostsDialog.search") ?? undefined}
                                 {...filterFieldProps}
                                 value={search}
                                 onChange={(e) => setSearch(e.target.value)}

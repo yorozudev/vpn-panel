@@ -109,7 +109,7 @@ def test_defaults_have_empty_chat_fields():
         assert getattr(BotSettingsPayload(), key) == ""
 
 
-def _response_headers(bot_settings: dict, *, revoked: bool = False) -> dict:
+def _response_headers(bot_settings: dict, *, revoked: bool = False, interval: int = 12) -> dict:
     from types import SimpleNamespace
 
     from app.subscription.subscription_service import build_subscription_response_headers
@@ -121,11 +121,10 @@ def _response_headers(bot_settings: dict, *, revoked: bool = False) -> dict:
             "sub_profile_url": "",
             "sub_profile_title": "t",
             "bot_url": "",
-            "sub_update_interval": 12,
             "sub_support_url": "",
             **bot_settings,
         },
-        panel_settings={},
+        panel_settings={"sub_update_interval": interval},
         announce_text="",
         subscription_userinfo="",
         user_agent="",
@@ -150,6 +149,10 @@ def test_announce_url_prefers_web_url():
     assert _response_headers({"bot_url": "https://t.me/bot"})["announce-url"] == "https://t.me/bot"
 
 
+def test_response_headers_take_profile_update_interval_from_panel():
+    assert _response_headers({}, interval=7)["profile-update-interval"] == "7"
+
+
 @pytest.mark.parametrize(("revoked", "mode", "has_chat"), [(False, "menu", True), (True, "telegram", False)])
 def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mode, has_chat):
     import sys
@@ -167,14 +170,51 @@ def test_page_context_passes_source_bot_id_and_revoked(monkeypatch, revoked, mod
     monkeypatch.setattr(page.crud, "get_user_active_devices", lambda *_a: [])
     monkeypatch.setattr(page, "user_has_bs_access", lambda *_a: False)
     monkeypatch.setattr(page.crud, "get_global_setting", lambda *_a: None)
-    monkeypatch.setattr(page, "devices_json", lambda _d: "[]")
     monkeypatch.setattr(page.UserResponse, "model_validate", classmethod(lambda _cls, obj: obj))
-    dbuser = SimpleNamespace(bot=SimpleNamespace(source_bot_id=7))
+    device = SimpleNamespace(
+        id=1,
+        status="active",
+        device_model="Test",
+        device_os=None,
+        ver_os=None,
+        user_agent=None,
+    )
+    dbuser = SimpleNamespace(
+        bot=SimpleNamespace(source_bot_id=7, title="  Test VPN  "),
+        username="test",
+        status="active",
+        used_traffic=42,
+        data_limit=None,
+        expire=None,
+        data_limit_reset_strategy="no_reset",
+        device_limit=None,
+        bs_monthly_used=0,
+        bs_monthly_limit_total=None,
+        subscription_url="https://vpn.example/sub/TEST-SECRET",
+        subscription_token="TEST-SECRET",
+        links=["test link"],
+        proxies={"test": "test"},
+    )
+    device.user = dbuser
+    monkeypatch.setattr(page.crud, "get_user_registered_devices", lambda *_a: [device])
 
     ctx = page.build_subscription_page_context(None, dbuser, "TOKEN", revoked=revoked)
 
+    assert ctx["service_name"] == "Test VPN"
     assert ctx["support"]["mode"] == mode
     assert ctx["support"]["token"] == "TOKEN"
     assert (ctx["support"]["chat"] is not None) == has_chat
     if has_chat:
         assert ctx["support"]["chat"]["bot_id"] == 7
+
+    assert ctx["user"].username == "test"
+    if revoked:
+        assert not hasattr(ctx["user"], "subscription_url")
+        assert not hasattr(ctx["user"], "subscription_token")
+        assert not hasattr(ctx["user"], "links")
+        assert not hasattr(ctx["user"], "proxies")
+        assert ctx["devices"][0]["id"] == 1
+        assert "user" not in ctx["devices"][0]
+    else:
+        assert ctx["user"] is dbuser
+        assert ctx["devices"] == [device]

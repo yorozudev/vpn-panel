@@ -1,10 +1,10 @@
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from operator import attrgetter
-from typing import Any, cast
+from typing import Any
 
 from pymysql.err import OperationalError
-from sqlalchemy import and_, bindparam, insert, select, text, update
+from sqlalchemy import Select, and_, bindparam, insert, select, text, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -13,10 +13,12 @@ from sqlalchemy.sql.dml import Insert
 from app import logger, scheduler, xray
 from app.db import GetDB, crud
 from app.db.models import Admin, BotBsDaily, Node, NodeUsage, NodeUserBsUsage, NodeUserUsage, System, User
+from app.models.node import NodeStatus
 from app.models.user import UserResponse
 from app.services.entry_routes import collect_entry_routes
 from app.services.node_realtime import get_route_observations, set_nodes_online
-from app.utils.concurrency import get_xray_executor
+from app.utils.concurrency import get_usage_executor
+from app.utils.usage_runtime import StaleObservationError, completed_results, ready_apis, usage_state
 from app.xray.bs_limit import bs_counter_step, bs_usage_period, period_keys
 from app.xray.device_credentials import parse_xray_identity
 from app.xray.route_online import build_routed_online, identity_of
@@ -29,9 +31,15 @@ from config import (
     NODE_USER_USAGE_CLEANUP_BATCH_SIZE,
     NODE_USER_USAGE_RETENTION_DAYS,
     NOTIFY_USER_CONNECTED,
+    XRAY_THREAD_POOL_SIZE,
 )
 from xray_api import XRay as XRayAPI
-from xray_api import exc as xray_exc
+from xray_api.telemetry import stats_node
+
+usage_state.configure(
+    periods={"user": JOB_RECORD_USER_USAGES_INTERVAL, "node": JOB_RECORD_NODE_USAGES_INTERVAL},
+    workers=XRAY_THREAD_POOL_SIZE,
+)
 
 
 def safe_execute(db: Session, stmt, params=None):
@@ -69,7 +77,7 @@ def record_user_stats(params: list, node_id: int | None, consumption_factor: flo
 
     with GetDB() as db:
         # make user usage row if doesn't exist
-        select_stmt = select(NodeUserUsage.user_id).where(
+        select_stmt: Select[int | None] = select(NodeUserUsage.user_id).where(
             and_(NodeUserUsage.node_id == node_id, NodeUserUsage.created_at == created_at)
         )
         existings = [r[0] for r in db.execute(select_stmt).fetchall()]
@@ -290,7 +298,7 @@ def record_node_stats(params: dict, node_id: int | None):
 
     with GetDB() as db:
         # make node usage row if doesn't exist
-        select_stmt = select(NodeUsage.node_id).where(
+        select_stmt: Select[int | None] = select(NodeUsage.node_id).where(
             and_(NodeUsage.node_id == node_id, NodeUsage.created_at == created_at)
         )
         notfound = db.execute(select_stmt).first() is None
@@ -308,15 +316,22 @@ def record_node_stats(params: dict, node_id: int | None):
         safe_execute(db, update_stmt, params)
 
 
-def get_users_stats(api: XRayAPI):
+def _read_stats(node_id, reader, api):
+    token = stats_node.set("local" if node_id is None else str(node_id))
     try:
-        params = defaultdict(int)
-        for stat in filter(attrgetter("value"), api.get_users_stats(reset=True, timeout=30)):
-            uid, device_id = parse_xray_identity(stat.name)
-            params[(uid, device_id)] += stat.value
-        return [{"uid": uid, "device_id": device_id, "value": value} for (uid, device_id), value in params.items()]
-    except xray_exc.XrayError:
-        return []
+        return reader(api)
+    finally:
+        stats_node.reset(token)
+
+
+def get_users_stats(api: XRayAPI):
+    params = defaultdict(int)
+    for stat in filter(attrgetter("value"), api.get_users_stats(reset=True, timeout=30)):
+        if stat.name.startswith("cascade-"):
+            continue
+        uid, device_id = parse_xray_identity(stat.name)
+        params[(uid, device_id)] += stat.value
+    return [{"uid": uid, "device_id": device_id, "value": value} for (uid, device_id), value in params.items()]
 
 
 def record_legacy_activity(api_params: dict) -> None:
@@ -341,14 +356,107 @@ def record_legacy_activity(api_params: dict) -> None:
 
 
 def get_outbounds_stats(api: XRayAPI):
+    return [
+        {"up": stat.value, "down": 0} if stat.link == "uplink" else {"up": 0, "down": stat.value}
+        for stat in filter(attrgetter("value"), api.get_outbounds_stats(reset=True, timeout=10))
+    ]
+
+
+def _usage_context():
+    # До reset=True: при недоступной БД не забираем необратимую delta без
+    # знания БС-владения. Один запрос метаданных на тик, не на ноду/скрейп.
+    revision = usage_state.metadata_revision()
+    with GetDB() as db:
+        rows = (
+            db.query(Node.id, Node.name, Node.is_bs, Node.owner_bot_id)
+            .filter(
+                Node.status != NodeStatus.disabled,
+            )
+            .all()
+        )
+    owners = {row.id: row.owner_bot_id for row in rows if row.is_bs}
+    enabled = {row.id: row.name for row in rows}
+    apis = {None: (xray.api, 1)}
+    apis.update({node: value for node, value in ready_apis(xray.nodes).items() if node in enabled})
+    tokens = usage_state.observe_nodes(enabled, revision=revision)
+    apis = {node: value for node, value in apis.items() if node is None or node in tokens}
+    return apis, owners, tokens
+
+
+def _admin_totals(values, cache):
+    missing = {p["uid"] for p in values} - cache.keys()
+    if missing:
+        try:
+            with GetDB() as db:
+                found = dict(db.query(User.id, User.admin_id).filter(User.id.in_(missing)).all())
+            cache.update({uid: found.get(uid) for uid in missing})
+        except Exception:
+            usage_state.mark_failure("user", "admin_map")
+            logger.exception("[record_user_usages] admin mapping failed; retaining primary user accounting")
+            return {}, False
+    totals = defaultdict(int)
+    for value in values:
+        admin_id = cache.get(value["uid"])
+        if admin_id:
+            totals[admin_id] += value["value"]
+    return totals, True
+
+
+def _record_user_totals(params, coefficient, admin_cache):
+    if not params:
+        return True
+    values = [{"uid": int(p["uid"]), "value": int(p["value"] * coefficient)} for p in params]
+    totals, mapped = _admin_totals(values, admin_cache)
+    # Independent session after a failed lookup rollback: secondary admin
+    # aggregate must not prevent the primary counter from recording delta.
+    with GetDB() as db:
+        stmt = (
+            update(User)
+            .where(User.id == bindparam("uid"))
+            .values(
+                used_traffic=User.used_traffic + bindparam("value"),
+                online_at=datetime.utcnow(),
+            )
+        )
+        safe_execute(db, stmt, values)
+        if totals:
+            stmt = (
+                update(Admin)
+                .where(Admin.id == bindparam("admin_id"))
+                .values(
+                    users_usage=Admin.users_usage + bindparam("value"),
+                )
+            )
+            safe_execute(db, stmt, [{"admin_id": admin_id, "value": value} for admin_id, value in totals.items()])
+    return mapped
+
+
+def _write_usage(kind, node_id, stage, write):
     try:
-        params = [
-            {"up": stat.value, "down": 0} if stat.link == "uplink" else {"up": 0, "down": stat.value}
-            for stat in filter(attrgetter("value"), api.get_outbounds_stats(reset=True, timeout=10))
-        ]
-        return params
-    except xray_exc.XrayError:
-        return []
+        result = write()
+    except Exception as exc:
+        # Delta уже сброшена. Запись автоматически не повторяется: частично
+        # зафиксированный инкремент нельзя ещё раз применять без receipt.
+        usage_state.mark_failure(kind, stage)
+        logger.error("[record_%s_usages] node=%s stage=%s failed: %s", kind, node_id, stage, exc, exc_info=True)
+        return False
+    return result is not False
+
+
+def _record_user_node(params, node_id, coefficient, owners, admin_cache):
+    success = _write_usage("user", node_id, "totals", lambda: _record_user_totals(params, coefficient, admin_cache))
+    if not DISABLE_RECORDING_NODE_USER_USAGE:
+        recorded = _write_usage("user", node_id, "history", lambda: record_user_stats(params, node_id, coefficient))
+        success = recorded and success
+        if node_id in owners:
+            recorded = _write_usage(
+                "user",
+                node_id,
+                "bs",
+                lambda: record_bs_user_stats(params, node_id, coefficient, owners[node_id] is None),
+            )
+            success = recorded and success
+    return success
 
 
 def has_connection_history(user: Any) -> bool:
@@ -392,171 +500,132 @@ def notify_first_user_connections(
         logger.warning("[user_connected] failed to load first-connected users: %s: %s", type(exc).__name__, exc)
 
 
-def record_user_usages() -> None:
-    api_instances: dict[int | None, Any] = {None: xray.api}
-    usage_coefficient: dict[int | None, float] = {None: 1}  # default usage coefficient for the main api instance
-
-    for remote_node_id, raw_node in list(xray.nodes.items()):
-        node = cast(Any, raw_node)
-        if node.connected and node.started:
-            api_instances[remote_node_id] = node.api
-            usage_coefficient[remote_node_id] = node.usage_coefficient  # fetch the usage coefficient
-
-    executor = get_xray_executor()
-    futures = {node_id: executor.submit(get_users_stats, api) for node_id, api in api_instances.items()}
-    # Сбой одной ноды не должен ронять весь джоб и терять статистику остальных.
-    api_params: dict[int | None, list[dict[str, Any]]] = {}
-    failed_nodes: set[int] = set()
-    for node_id, future in futures.items():
-        try:
-            api_params[node_id] = future.result()
-        except Exception as e:
-            logger.warning(f"[record_user_usages] failed to collect stats for node {node_id}: {type(e).__name__}: {e}")
-            api_params[node_id] = []
-            if node_id is not None:
-                failed_nodes.add(node_id)
-
-    record_legacy_activity(api_params)
-
-    # Тот же ответ Xray используем для realtime online: никаких дополнительных
-    # обращений к Stats API. Access log Entry даёт только маршрут, активность —
-    # текущий stats snapshot, поэтому long-lived connections не теряются.
-    try:
-        entry_routes = collect_entry_routes()
-    except Exception as exc:
-        logger.warning("[realtime] failed to load cascade routes: %s", exc)
-        entry_routes = []
-    node_params = {node_id: params for node_id, params in api_params.items() if node_id is not None}
-    observations = {}
-    for entry_id in {route["entry_node_id"] for route in entry_routes}:
-        identities = {identity_of(param) for param in node_params.get(entry_id, [])}
-        observations.update(get_route_observations(entry_id, identities))
-    set_nodes_online(build_routed_online(node_params, failed_nodes, entry_routes, observations))
-
-    users_usage_totals: defaultdict[Any, int] = defaultdict(int)
-    for node_id, params in api_params.items():
-        coefficient = usage_coefficient.get(node_id, 1)  # get the usage coefficient for the node
-        for param in params:
-            users_usage_totals[param["uid"]] += int(param["value"] * coefficient)  # apply the usage coefficient
-    users_usage = list({"uid": uid, "value": value} for uid, value in users_usage_totals.items())
-    if not users_usage:
-        return
-
-    admin_usage: defaultdict[int, int] = defaultdict(int)
-    never_connected_users: set[int] = set()
-    connection_tracking_ready = False
-    activity_at = datetime.utcnow()
-    user_ids = [int(u["uid"]) for u in users_usage]
+def never_connected_user_ids(params: list[dict[str, Any]]) -> set[int]:
+    """Сняток истории до записи трафика текущей ноды."""
+    user_ids = {int(param["uid"]) for param in params if int(param.get("value", 0)) > 0}
+    if not user_ids:
+        return set()
     try:
         with GetDB() as db:
-            user_rows = (
-                db.query(User.id, User.admin_id, User.online_at, User.used_traffic, User.reseted_usage)
+            rows = (
+                db.query(User.id, User.online_at, User.used_traffic, User.reseted_usage)
                 .filter(User.id.in_(user_ids))
                 .all()
             )
-            user_admin_map = {int(row.id): row.admin_id for row in user_rows}
-            never_connected_users = {int(row.id) for row in user_rows if not has_connection_history(row)}
-            connection_tracking_ready = True
-        for user_usage in users_usage:
-            admin_id = user_admin_map.get(int(user_usage["uid"]))
-            if admin_id:
-                admin_usage[admin_id] += user_usage["value"]
-    except Exception as e:
-        # Не можем посчитать admin-агрегат — это не повод терять учёт трафика
-        # самих юзеров, просто пропускаем admin-обновление этого тика.
-        logger.warning(f"[record_user_usages] failed to build admin usage map: {type(e).__name__}: {e}")
-        admin_usage = defaultdict(int)
+            return {int(row.id) for row in rows if not has_connection_history(row)}
+    except Exception as exc:
+        logger.warning("[user_connected] failed to read connection history: %s: %s", type(exc).__name__, exc)
+        return set()
 
-    # record users usage
-    try:
-        with GetDB() as db:
-            stmt = (
-                update(User)
-                .where(User.id == bindparam("uid"))
-                .values(used_traffic=User.used_traffic + bindparam("value"), online_at=activity_at)
-            )
 
-            safe_execute(db, stmt, users_usage)
-
-            admin_data = [{"admin_id": admin_id, "value": value} for admin_id, value in admin_usage.items()]
-            if admin_data:
-                admin_update_stmt = (
-                    update(Admin)
-                    .where(Admin.id == bindparam("admin_id"))
-                    .values(users_usage=Admin.users_usage + bindparam("value"))
-                )
-                safe_execute(db, admin_update_stmt, admin_data)
-    except Exception as e:
-        # Счётчики xray уже сброшены (reset=True), трафик этого тика потерян
-        # безвозвратно — но джоб не должен умирать и пропускать следующие тики.
-        logger.error(f"[record_user_usages] failed to write user/admin usage: {type(e).__name__}: {e}")
-    else:
-        if connection_tracking_ready:
-            notify_first_user_connections(api_params, never_connected_users)
-
-    if DISABLE_RECORDING_NODE_USER_USAGE:
-        return
-
-    # id всех БС-нод — для них дополнительно ведём node_user_bs_usage. Заодно
-    # вытягиваем владельца (NPVPN-2044.1): одним запросом, не по одному на тик,
-    # чтобы не плодить лишний SELECT на горячем пути (джоба тикает каждые 10 с).
-    try:
-        with GetDB() as db:
-            bs_node_owners = dict(db.query(Node.id, Node.owner_bot_id).filter(Node.is_bs.is_(True)).all())
-    except Exception as e:
-        logger.warning(f"[record_user_usages] failed to load BS node ids: {type(e).__name__}: {e}")
-        bs_node_owners = {}
-    bs_node_ids = set(bs_node_owners)
-
-    for node_id, params in api_params.items():
+def record_user_usages() -> None:
+    with usage_state.track_tick("user") as tick:
         try:
-            record_user_stats(params, node_id, usage_coefficient[node_id])
-        except Exception as e:
-            logger.warning(
-                f"[record_user_usages] failed to record node_user_usage for node {node_id}: {type(e).__name__}: {e}"
+            apis, owners, tokens = _usage_context()
+        except StaleObservationError:
+            tick.failed = True
+            usage_state.mark_failure("user", "metadata_changed")
+            logger.debug("[record_user_usages] lifecycle changed before collection; retry next scheduled tick")
+            return
+        except Exception:
+            tick.failed = True
+            usage_state.mark_failure("user", "metadata")
+            logger.exception("[record_user_usages] unable to load metadata before collecting deltas")
+            return
+
+        admin_cache: dict[int, int | None] = {}
+        api_params: dict[int | None, list[dict[str, Any]]] = {}
+        failed_nodes: set[int] = set()
+        tasks = (
+            (
+                node_id,
+                lambda node=node_id, api=api: usage_state.collect(
+                    node, tokens.get(node), lambda: _read_stats(node, get_users_stats, api)
+                ),
             )
-        # node_id=None (главный xray-инстанс) никогда не попадает в bs_node_ids
-        # (там только целочисленные id нод из БД), поэтому БС-учёт его не трогает.
-        if node_id in bs_node_ids:
-            try:
-                billable = bs_node_owners.get(node_id) is None
-                record_bs_user_stats(params, cast(int, node_id), usage_coefficient[node_id], billable)
-            except Exception as e:
-                logger.warning(
-                    f"[record_user_usages] failed to record node_user_bs_usage for "
-                    f"node {node_id}: {type(e).__name__}: {e}"
-                )
+            for node_id, (api, _factor) in apis.items()
+        )
+        for node_id, outcome in completed_results(get_usage_executor(), tasks, limit=XRAY_THREAD_POOL_SIZE):
+            if outcome.error is not None:
+                tick.failed = True
+                usage_state.mark_failure("user", "collect")
+                logger.warning("[record_user_usages] node=%s collection failed: %s", node_id, outcome.error)
+                if node_id is not None:
+                    failed_nodes.add(node_id)
+                continue
+
+            api_params[node_id] = outcome.data
+            never_connected_users = never_connected_user_ids(outcome.data)
+            if _record_user_node(outcome.data, node_id, apis[node_id][1], owners, admin_cache):
+                usage_state.mark_success(node_id, "user", tokens.get(node_id))
+                notify_first_user_connections({node_id: outcome.data}, never_connected_users)
+            else:
+                tick.failed = True
+
+        record_legacy_activity(api_params)
+
+        # Realtime использует те же успешно прочитанные stats snapshots, без
+        # дополнительных обращений к Xray API.
+        try:
+            entry_routes = collect_entry_routes()
+        except Exception as exc:
+            logger.warning("[realtime] failed to load cascade routes: %s", exc)
+            entry_routes = []
+        node_params = {node_id: params for node_id, params in api_params.items() if node_id is not None}
+        observations = {}
+        for entry_id in {route["entry_node_id"] for route in entry_routes}:
+            identities = {identity_of(param) for param in node_params.get(entry_id, [])}
+            observations.update(get_route_observations(entry_id, identities))
+        set_nodes_online(build_routed_online(node_params, failed_nodes, entry_routes, observations))
+
+
+def _record_node_total(params):
+    up = sum(p["up"] for p in params)
+    down = sum(p["down"] for p in params)
+    if up or down:
+        with GetDB() as db:
+            safe_execute(db, update(System).values(uplink=System.uplink + up, downlink=System.downlink + down))
 
 
 def record_node_usages():
-    api_instances = {None: xray.api}
-    for node_id, node in list(xray.nodes.items()):
-        if node.connected and node.started:
-            api_instances[node_id] = node.api
-
-    executor = get_xray_executor()
-    futures = {node_id: executor.submit(get_outbounds_stats, api) for node_id, api in api_instances.items()}
-    api_params = {node_id: future.result() for node_id, future in futures.items()}
-
-    total_up = 0
-    total_down = 0
-    for node_id, params in api_params.items():
-        for param in params:
-            total_up += param["up"]
-            total_down += param["down"]
-    if not (total_up or total_down):
-        return
-
-    # record nodes usage
-    with GetDB() as db:
-        stmt = update(System).values(uplink=System.uplink + total_up, downlink=System.downlink + total_down)
-        safe_execute(db, stmt)
-
-    if DISABLE_RECORDING_NODE_USAGE:
-        return
-
-    for node_id, params in api_params.items():
-        record_node_stats(params, node_id)
+    with usage_state.track_tick("node") as tick:
+        try:
+            apis, _owners, tokens = _usage_context()
+        except StaleObservationError:
+            tick.failed = True
+            usage_state.mark_failure("node", "metadata_changed")
+            logger.debug("[record_node_usages] lifecycle changed before collection; retry next scheduled tick")
+            return
+        except Exception:
+            usage_state.mark_failure("node", "metadata")
+            tick.failed = True
+            logger.exception("[record_node_usages] unable to load metadata before collecting deltas")
+            return
+        tasks = (
+            (
+                node_id,
+                lambda node=node_id, api=api: usage_state.collect(
+                    node, tokens.get(node), lambda: _read_stats(node, get_outbounds_stats, api)
+                ),
+            )
+            for node_id, (api, _factor) in apis.items()
+        )
+        for node_id, outcome in completed_results(get_usage_executor(), tasks, limit=XRAY_THREAD_POOL_SIZE):
+            if outcome.error is not None:
+                tick.failed = True
+                usage_state.mark_failure("node", "collect")
+                logger.warning("[record_node_usages] node=%s collection failed: %s", node_id, outcome.error)
+                continue
+            success = _write_usage("node", node_id, "totals", lambda data=outcome.data: _record_node_total(data))
+            if not DISABLE_RECORDING_NODE_USAGE:
+                recorded = _write_usage(
+                    "node", node_id, "history", lambda data=outcome.data, node=node_id: record_node_stats(data, node)
+                )
+                success = success and recorded
+            if success:
+                usage_state.mark_success(node_id, "node", tokens.get(node_id))
+            else:
+                tick.failed = True
 
 
 def cleanup_node_user_usages():

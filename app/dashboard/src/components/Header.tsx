@@ -100,6 +100,9 @@ export const Header: FC<HeaderProps> = ({ actions }) => {
       </Text>
       <Box overflow="auto" css={{ direction: "rtl" }}>
         <HStack alignItems="center">
+          {/* Обёртка: HStack ставит детям margin, а меню без портала кладёт свой
+              popper-контейнер прямо сюда — Popper ругался на margin в консоли. */}
+          <Box>
           <Menu>
             <MenuButton
               as={IconButton}
@@ -159,7 +162,7 @@ export const Header: FC<HeaderProps> = ({ actions }) => {
                     maxW="200px"
                     fontSize="sm"
                     icon={<BotSettingsIcon />}
-                    onClick={onEditingBotSettings.bind(null, true)}
+                    onClick={() => onEditingBotSettings(true)}
                   >
                     {t("header.botSettings")}
                   </MenuItem>
@@ -188,6 +191,7 @@ export const Header: FC<HeaderProps> = ({ actions }) => {
               </Link>
             </MenuList>
           </Menu>
+          </Box>
 
           {isSudo() && (
             <IconButton

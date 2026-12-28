@@ -7,13 +7,35 @@ on:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0.34
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_DATABASE: review
+          MYSQL_ROOT_HOST: "%"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      TEST_MYSQL_DSN: mysql+pymysql://root@127.0.0.1:3306/review
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v5
+      # Зависимости lock-файла содержат колёса для CPython 3.12/3.13;
+      # без пина uv скачивает текущий 3.14, для которого pydantic-core 2.27.2
+      # пытается собраться через неподдерживаемый PyO3.
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
       # Node для тестов, исполняющих фронтовую логику: .ts-модули дашборда
       # (tests/test_hosts_dialog_logic_js.py) Node снимает с типов сам с 22.18.
       - uses: actions/setup-node@v4
@@ -24,8 +46,9 @@ jobs:
       - name: Install dashboard dependencies for form contract tests
         working-directory: app/dashboard
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Install Python dependencies
-        run: uv sync --all-groups --frozen
+      # Docker and mypy use Python 3.12; newer runner Python may be incompatible
+      # with the pinned pydantic-core/PyO3 build.
+      - run: uv sync --python 3.12 --all-groups
       - name: ruff check
         run: uv run ruff check .
       - name: ruff format
@@ -43,7 +66,10 @@ jobs:
           # отключаем pipefail, чтобы итоговый статус определял mypy-baseline filter,
           # а не mypy. filter вернёт ненулевой код только на НОВЫХ ошибках.
           set +o pipefail
-          uv run mypy app | uv run mypy-baseline filter
+          # Overload notes change across mypy versions; only errors are debt.
+          # Filter by message level, not baseline category: errors without an error
+          # code must remain visible and fail the check.
+          uv run mypy app | uv run python scripts/filter_mypy_notes.py | uv run mypy-baseline filter
       - name: Install Xray
         # tests/test_export_openapi.py импортирует приложение, а XRayCore
         # при импорте вызывает `xray version`. Без бинарника pytest падает

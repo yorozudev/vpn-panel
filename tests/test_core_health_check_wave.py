@@ -15,7 +15,7 @@ import importlib.util
 import pathlib
 import sys
 import types
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -32,6 +32,8 @@ class _NodeStatus(str, enum.Enum):
 class _DBNode:
     def __init__(self, node_id, status, name=None):
         self.id = node_id
+        self.config_apply_pending = False
+        self.deletion_pending = False
         self.status = status
         self.name = name or f"node-{node_id}"
 
@@ -43,7 +45,9 @@ def job(monkeypatch):
     Имя файла начинается с цифры, поэтому обычный import невозможен — только по пути.
     """
     app_pkg = sys.modules["app"]
-    monkeypatch.setattr(app_pkg, "app", MagicMock(), raising=False)
+    app_instance = MagicMock()
+    app_instance.on_event.side_effect = lambda _event: lambda func: func
+    monkeypatch.setattr(app_pkg, "app", app_instance, raising=False)
     monkeypatch.setattr(app_pkg, "xray", MagicMock(), raising=False)
 
     db_stub = types.ModuleType("app.db")
@@ -123,17 +127,17 @@ def test_no_wave_when_connecting_node_is_already_locked(job):
     job.xray.operations.connect_node.assert_not_called()
 
 
-def test_wave_is_built_when_node_needs_reconnect(job):
+def test_node_wave_is_not_built_before_executor_admission(job):
     include_db_users = _arrange(job, [_DBNode(1, _NodeStatus.error)])
 
     job.core_health_check()
 
-    include_db_users.assert_called_once()
+    include_db_users.assert_not_called()
     job.xray.operations.connect_node.assert_called_once()
-    assert job.xray.operations.connect_node.call_args.args[1] == {"wave": "config"}
+    assert job.xray.operations.connect_node.call_args.args == (1,)
 
 
-def test_wave_is_built_once_per_tick_and_shared(job):
+def test_repeated_health_requests_carry_no_wave_config(job):
     """Конфиг волны один на тик — иначе каждая нода тащила бы свою копию всех юзеров."""
     include_db_users = _arrange(
         job,
@@ -142,11 +146,10 @@ def test_wave_is_built_once_per_tick_and_shared(job):
 
     job.core_health_check()
 
-    include_db_users.assert_called_once()
+    include_db_users.assert_not_called()
     assert job.xray.operations.connect_node.call_count == 3
 
-    configs = [call.args[1] for call in job.xray.operations.connect_node.call_args_list]
-    assert all(config is configs[0] for config in configs)
+    assert all(len(call.args) == 1 for call in job.xray.operations.connect_node.call_args_list)
 
 
 def test_previous_wave_memory_is_returned_to_kernel(job, monkeypatch):
@@ -158,3 +161,148 @@ def test_previous_wave_memory_is_returned_to_kernel(job, monkeypatch):
     job.core_health_check()
 
     assert calls == ["trim"]
+
+
+def test_app_shutdown_releases_remote_nodes(job):
+    job.app_shutdown()
+
+    job.xray.core.stop.assert_called_once()
+    job.xray.operations.release_remote_nodes.assert_called_once()
+
+
+def test_missing_node_transport_is_created_only_after_admission(job):
+    _arrange(job, [_DBNode(1, _NodeStatus.error)])
+    job.xray.nodes = {}
+    job.core_health_check()
+    job.xray.operations.add_node.assert_not_called()
+    job.xray.operations.connect_node.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [_NodeStatus.connecting, _NodeStatus.disabled])
+def test_health_recovers_pending_manual_apply_including_disabled(job, status):
+    """Незавершённая ручная правка восстанавливается существующим health тиком."""
+    node = _DBNode(7, status)
+    node.config_apply_pending = True
+    job.crud.get_nodes.return_value = [node]
+    job.xray.core.started = True
+    job.core_health_check()
+    job.xray.operations.apply_node.assert_called_once_with(7, recover=True)
+    job.xray.operations.connect_node.assert_not_called()
+    job.crud.get_nodes.assert_called_once_with(
+        db=job.crud.get_nodes.call_args.kwargs["db"], enabled=True, include_pending=True
+    )
+
+
+def test_startup_keeps_pending_and_separates_normal_restore(job):
+    """Startup восстанавливает pending HARD и отключение, остальные ноды — SOFT."""
+    nodes = [_DBNode(7, _NodeStatus.connecting), _DBNode(8, _NodeStatus.disabled), _DBNode(9, _NodeStatus.connected)]
+    nodes[0].config_apply_pending = nodes[1].config_apply_pending = True
+    job.crud.get_nodes.return_value = nodes
+    job.start_core()
+    assert job.xray.operations.apply_node.call_args_list == [call(7, recover=True), call(8, recover=True)]
+    job.xray.operations.connect_nodes.assert_called_once_with([9])
+    assert [call.args[1].id for call in job.crud.update_node_status.call_args_list] == [9]
+
+
+def test_pending_recovery_does_not_consume_ordinary_budget_at_cap_one(job, monkeypatch):
+    pending = _DBNode(7, _NodeStatus.disabled)
+    pending.config_apply_pending = True
+    other = _DBNode(8, _NodeStatus.error)
+    job.crud.get_nodes.return_value = [pending, other]
+    job.xray.core.started = True
+    job.xray.nodes = {}
+    monkeypatch.setattr(job, "XRAY_NODE_MAX_CONCURRENT_CONNECTS", 1)
+    for _ in range(3):
+        job.core_health_check()
+    assert job.xray.operations.connect_node.call_count == 3
+    assert all(call.args[0] == 8 for call in job.xray.operations.connect_node.call_args_list)
+
+
+@pytest.mark.parametrize("pending_status", [_NodeStatus.connecting, _NodeStatus.disabled])
+def test_pending_after_exhausted_ordinary_budget_is_still_recovered(job, monkeypatch, pending_status):
+    """Исчерпанный лимит не прерывает обход до pending после обычных нод."""
+    first = _DBNode(1, _NodeStatus.error)
+    second = _DBNode(2, _NodeStatus.error)
+    pending = _DBNode(3, pending_status)
+    pending.config_apply_pending = True
+    job.crud.get_nodes.return_value = [first, second, pending]
+    job.xray.core.started = True
+    job.xray.nodes = {1: MagicMock(), 2: MagicMock()}
+    job.xray.operations.is_connect_in_progress.return_value = False
+    monkeypatch.setattr(job, "XRAY_NODE_MAX_CONCURRENT_CONNECTS", 1)
+    monkeypatch.setattr(job, "_should_force_reconnect", lambda *_args: True)
+
+    for _ in range(3):
+        job.core_health_check()
+
+    assert job.xray.operations.connect_node.call_count == 3
+    assert all(call.args[0] == 1 for call in job.xray.operations.connect_node.call_args_list)
+    assert job.xray.operations.apply_node.call_count == 3
+    assert job.xray.operations.apply_node.call_args_list == [call(3, recover=True)] * 3
+
+
+@pytest.mark.parametrize("startup", [False, True])
+def test_pending_admission_failure_does_not_abort_other_nodes_or_job(job, startup):
+    nodes = [_DBNode(7, _NodeStatus.disabled), _DBNode(8, _NodeStatus.disabled), _DBNode(9, _NodeStatus.error)]
+    nodes[0].config_apply_pending = nodes[1].config_apply_pending = True
+    _arrange(job, nodes)
+    job.xray.operations.apply_node.side_effect = [RuntimeError("database unavailable"), None]
+    if startup:
+        job.scheduler.add_job.reset_mock()
+        job.start_core()
+        job.scheduler.add_job.assert_called_once()
+        job.xray.operations.connect_nodes.assert_called_once_with([9])
+    else:
+        job.core_health_check()
+        job.xray.operations.connect_node.assert_called_once()
+    assert job.xray.operations.apply_node.call_args_list == [call(7, recover=True), call(8, recover=True)]
+
+
+def test_pending_recovered_before_slow_normal_health_probes(job, monkeypatch):
+    nodes = [
+        _DBNode(1, _NodeStatus.error),
+        _DBNode(2, _NodeStatus.error),
+        _DBNode(3, _NodeStatus.connected),
+        _DBNode(4, _NodeStatus.disabled),
+    ]
+    nodes[3].config_apply_pending = True
+    _arrange(job, nodes)
+    monkeypatch.setattr(job, "XRAY_NODE_MAX_CONCURRENT_CONNECTS", 1)
+    job.core_health_check()
+    job.xray.operations.apply_node.assert_called_once_with(4, recover=True)
+    job.xray.nodes[3].api.get_sys_stats.assert_not_called()
+
+
+@pytest.mark.parametrize("startup", [False, True])
+def test_pending_delete_is_recovered_without_starting_node(job, startup):
+    node = _DBNode(7, _NodeStatus.disabled)
+    node.deletion_pending = True
+    _arrange(job, [node])
+
+    if startup:
+        job.start_core()
+        job.xray.operations.connect_nodes.assert_called_once_with([])
+    else:
+        job.core_health_check()
+    job.xray.operations.delete_node.assert_called_once_with(7, recover=True)
+    job.xray.operations.apply_node.assert_not_called()
+    job.xray.operations.connect_node.assert_not_called()
+
+
+@pytest.mark.parametrize("startup", [False, True])
+def test_failed_admin_stop_waits_for_manual_retry(job, startup):
+    """Не повторяем STOP недоступной выключенной ноды до новой команды администратора."""
+    disabled = _DBNode(7, _NodeStatus.disabled)
+    disabled.config_apply_pending = True
+    disabled.message = "old endpoint offline"
+    _arrange(job, [disabled])
+    if startup:
+        job.start_core()
+        job.xray.operations.connect_nodes.assert_called_once_with([])
+    else:
+        job.core_health_check()
+    job.xray.operations.apply_node.assert_not_called()
+    job.xray.operations.connect_node.assert_not_called()
+    disabled.message = None
+    job.core_health_check()
+    job.xray.operations.apply_node.assert_called_once_with(7, recover=True)

@@ -1,25 +1,31 @@
 import os
-from datetime import datetime
+from datetime import date, datetime
 from typing import cast
+from uuid import uuid4
 
 from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
     Column,
+    ColumnElement,
     Date,
     DateTime,
     Enum,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Table,
     Text,
     UniqueConstraint,
+    and_,
     func,
+    literal,
+    or_,
 )
-from sqlalchemy.dialects.mysql import LONGTEXT
+from sqlalchemy.dialects.mysql import DATETIME, LONGTEXT
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column, object_session, relationship
 from sqlalchemy.sql.expression import select, text
@@ -95,6 +101,11 @@ class Bot(Base):
     username = Column(String(64), unique=True, index=True, nullable=False)
     title = Column(String(128), nullable=True, default=None)
     source_bot_id = Column(BigInteger, unique=True, index=True, nullable=True)
+    external_bot = Column(Boolean, nullable=False, default=False, server_default=text("0"))
+    api_token_hash = Column(String(64), unique=True, nullable=True)
+    api_token_pending_hash: Mapped[str | None] = mapped_column(String(64), index=True)
+    api_token_rotation_id: Mapped[str | None] = mapped_column(String(128))
+    api_token_pending_expires_at: Mapped[datetime | None] = mapped_column(DateTime)
     admin_sync_enabled = Column(Boolean, nullable=False, default=True, server_default=text("1"))
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -102,6 +113,28 @@ class Bot(Base):
     users = relationship("User", back_populates="bot")
     settings = relationship("BotSettings", uselist=False, back_populates="bot", cascade="all, delete-orphan")
     hosts = relationship("ProxyHost", secondary=host_bot_association, back_populates="bots")
+
+
+class BotAccessRevocation(Base):
+    """Durable Xray delivery obligation; preserved even if the user is deleted."""
+
+    __tablename__ = "bot_access_revocations"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False, index=True)
+    bot_id = Column(Integer, nullable=False)
+    user_id = Column(Integer, nullable=False)
+    email = Column(String(100), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    attempted_at = Column(DateTime, nullable=True)
+    __table_args__ = (UniqueConstraint("node_id", "user_id", "email", name="uq_bot_access_revocation_target"),)
+
+
+class BotAccessRevokedSource(Base):
+    __tablename__ = "bot_access_revoked_sources"
+
+    source_bot_id = Column(BigInteger, primary_key=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 
 class BotSettings(Base):
@@ -155,6 +188,9 @@ class XrayTemplate(Base):
     title = Column(String(128), nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    # NPVPN-2366: null — документ в работе. Архив не удаляет версии и не обнуляет привязку хоста.
+    archived_at = Column(DateTime, nullable=True)
+    archived_by = Column(String(34), nullable=True)
 
     versions = relationship(
         "XrayTemplateVersion",
@@ -212,7 +248,10 @@ class User(Base):
     sub_updated_at = Column(DateTime, nullable=True, default=None)
     sub_last_user_agent = Column(String(512), nullable=True, default=None)
     subscription_token = Column(String(256), nullable=True, default=None)
+    subscription_url_prefix_override: Mapped[str | None] = mapped_column(String(512))
+    subscription_bot_transfer_id: Mapped[str | None] = mapped_column(String(36))
     bot_id = Column(Integer, ForeignKey("bots.id"), nullable=True, index=True)
+    legacy_panel_access = Column(Boolean, nullable=False, default=False, server_default=text("0"))
     bot = relationship("Bot", back_populates="users")
     created_at = Column(DateTime, default=datetime.utcnow)
     note = Column(String(500), nullable=True, default=None)
@@ -260,6 +299,14 @@ class User(Base):
 
     next_plan = relationship("NextPlan", uselist=False, back_populates="user", cascade="all, delete-orphan")
     devices = relationship("UserDevice", back_populates="user", cascade="all, delete-orphan")
+
+    @classmethod
+    def active_subscription_at(cls, timestamp: int) -> ColumnElement[bool]:
+        """SQL-условие действующей подписки для срезов панели. NULL и 0 означают бессрочную."""
+        return and_(
+            cls.status == UserStatus.active,
+            or_(cls.expire.is_(None), cls.expire == 0, cls.expire > literal(timestamp)),
+        )
 
     @hybrid_property
     def reseted_usage(self) -> int:
@@ -404,6 +451,7 @@ class User(Base):
 
         return build_subscription_url(
             cast(str | None, self.subscription_token),
+            prefix=self.subscription_url_prefix_override,
             bot_settings=resolve_bot_settings(self),
         )
 
@@ -447,6 +495,7 @@ class UserDevice(Base):
     # конфига клиентом, поэтому отдельно действует migration grace period.
     vless_config_delivered_at = Column(DateTime, nullable=True, default=None)
     first_seen = Column(DateTime, nullable=False, default=datetime.utcnow)
+    linked_at = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=True)
     last_seen = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
@@ -493,8 +542,56 @@ class CascadeRoute(Base):
     exit_node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
     entry_inbound_tag = Column(String(256), ForeignKey("inbounds.tag", ondelete="CASCADE"), nullable=False)
     cascade_inbound_tag = Column(String(256), ForeignKey("inbounds.tag", ondelete="CASCADE"), nullable=False)
+    exit_address: Mapped[str | None] = mapped_column(String(254))
 
     exit_node = relationship("Node", foreign_keys=[exit_node_id])
+
+
+class ManagedRoute(Base):
+    """Confirmed public route and the Xray configuration used by all reconnect paths."""
+
+    __tablename__ = "managed_routes"
+    __table_args__ = (
+        UniqueConstraint("entry_node_id", "entry_inbound_tag", name="uq_managed_route_inbound"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    entry_node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id"))
+    entry_inbound_tag: Mapped[str] = mapped_column(String(256))
+    listen_address: Mapped[str] = mapped_column(String(45))
+    listen_port: Mapped[int]
+    exit_node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id"))
+    exit_inbound_tag: Mapped[str] = mapped_column(String(256))
+    mode: Mapped[str] = mapped_column(String(16))
+    enabled: Mapped[bool] = mapped_column(default=False)
+    revision: Mapped[int] = mapped_column(default=0)
+    node_revision: Mapped[int] = mapped_column(default=0)
+    destination: Mapped[dict | None] = mapped_column(JSON)
+    previous: Mapped[dict | None] = mapped_column(JSON)
+    xray_excluded: Mapped[bool] = mapped_column(default=False)
+    xray_exit_node_id: Mapped[int | None] = mapped_column(ForeignKey("nodes.id"), index=True)
+    xray_exit_tag: Mapped[str | None] = mapped_column(String(256))
+    pending_operation_id: Mapped[str | None] = mapped_column(String(36))
+    operation_id: Mapped[str | None] = mapped_column(String(36))
+    detail: Mapped[str | None] = mapped_column(String(1024))
+    entry_node = relationship("Node", foreign_keys=[entry_node_id])
+    exit_node = relationship("Node", foreign_keys=[exit_node_id])
+
+
+class ManagedRouteOperation(Base):
+    __tablename__ = "managed_route_operations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    route_id: Mapped[int | None] = mapped_column(ForeignKey("managed_routes.id", ondelete="SET NULL"), index=True)
+    command: Mapped[dict] = mapped_column(JSON)
+    destination: Mapped[dict] = mapped_column(JSON)
+    endpoint: Mapped[dict] = mapped_column(JSON)
+    operator: Mapped[str] = mapped_column(String(256))
+    stage: Mapped[str] = mapped_column(String(24))
+    prior_listener: Mapped[str | None] = mapped_column(String(16))
+    node_revision: Mapped[int]
+    detail: Mapped[str | None] = mapped_column(String(1024))
 
 
 class NextPlan(Base):
@@ -555,6 +652,10 @@ class ProxyInbound(Base):
 
 class ProxyHost(Base):
     __tablename__ = "hosts"
+    managed_route_id: Mapped[int | None] = mapped_column(
+        ForeignKey("managed_routes.id", ondelete="RESTRICT"), index=True
+    )
+    managed_route = relationship("ManagedRoute")
     # __table_args__ = (
     #     UniqueConstraint('inbound_tag', 'remark'),
     # )
@@ -562,6 +663,8 @@ class ProxyHost(Base):
     id = Column(Integer, primary_key=True)
     remark = Column(String(256), unique=False, nullable=False)
     address = Column(String(256), unique=False, nullable=False)
+    is_placeholder = Column(Boolean, nullable=False, default=False, server_default="0")
+    legacy_panel_access = Column(Boolean, nullable=False, default=False, server_default=text("0"))
     port = Column(Integer, nullable=True)
     path = Column(String(256), unique=False, nullable=True)
     sni = Column(String(1000), unique=False, nullable=True)
@@ -688,27 +791,35 @@ class TLS(Base):
 class Node(Base):
     __tablename__ = "nodes"
 
-    id = Column(Integer, primary_key=True)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name = Column(String(256, collation="NOCASE"), unique=True)
-    address = Column(String(256), unique=False, nullable=False)
-    port = Column(Integer, unique=False, nullable=False)
-    api_port = Column(Integer, unique=False, nullable=False)
-    protocol = Column(
+    address: Mapped[str] = mapped_column(String(256), unique=False, nullable=False)
+    port: Mapped[int] = mapped_column(Integer, unique=False, nullable=False)
+    api_port: Mapped[int] = mapped_column(Integer, unique=False, nullable=False)
+    protocol: Mapped[NodeProtocol] = mapped_column(
         Enum(NodeProtocol),
         nullable=False,
         default=NodeProtocol.rest,
         server_default=NodeProtocol.rest.value,
     )
     xray_version = Column(String(32), nullable=True)
-    status = Column(Enum(NodeStatus), nullable=False, default=NodeStatus.connecting)
-    last_status_change = Column(DateTime, default=datetime.utcnow)
-    message = Column(String(1024), nullable=True)
+    # REST control session survives panel process restarts. Only a successful
+    # remote /disconnect clears it; local transport cleanup must preserve it.
+    control_session_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    config_apply_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("0"))
+    # Endpoint that may still run Xray while a manual apply is unfinished.
+    # Includes its session; target settings can already refer to another server.
+    config_apply_endpoint: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    deletion_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("0"))
+    status: Mapped[NodeStatus] = mapped_column(Enum(NodeStatus), nullable=False, default=NodeStatus.connecting)
+    last_status_change: Mapped[datetime | None] = mapped_column(DateTime, default=datetime.utcnow)
+    message: Mapped[str | None] = mapped_column(String(1024))
     created_at = Column(DateTime, default=datetime.utcnow)
     uplink = Column(BigInteger, default=0)
     downlink = Column(BigInteger, default=0)
     user_usages = relationship("NodeUserUsage", back_populates="node", cascade="all, delete-orphan")
     usages = relationship("NodeUsage", back_populates="node", cascade="all, delete-orphan")
-    usage_coefficient = Column(Float, nullable=False, server_default=text("1.0"), default=1)
+    usage_coefficient: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("1.0"), default=1)
     inbounds = relationship(
         "ProxyInbound",
         secondary=node_inbounds_association,
@@ -855,6 +966,23 @@ class NodeUserBlock(Base):
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 
+class TorrentUserBlock(Base):
+    """Временная блокировка пользователя на ноде из вебхука tblocker.
+
+    Единственный writer — POST /api/torrent-block. Подписка читает строки,
+    у которых blocked_until ещё в будущем, и подменяет заглушкой всю локацию,
+    где эта нода используется.
+    """
+
+    __tablename__ = "torrent_user_blocks"
+    __table_args__ = (UniqueConstraint("node_id", "user_id", name="uq_torrent_user_blocks"),)
+
+    id = Column(Integer, primary_key=True)
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    blocked_until = Column(DateTime, nullable=False)
+
+
 class NodeWeightSnapshot(Base):
     """Суточный снимок веса ноды = остаток лимита хостера (NPVPN-2072).
 
@@ -930,6 +1058,7 @@ class UserNodePin(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     host_id = Column(Integer, ForeignKey("hosts.id", ondelete="CASCADE"), nullable=False, index=True)
     node_ids = Column(JSON, nullable=False)
+    tunnel_targets: Mapped[list[dict[str, int]] | None] = mapped_column(JSON, nullable=True)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     expires_at = Column(DateTime, nullable=False)
     created_by = Column(String(64), nullable=False)
@@ -949,8 +1078,8 @@ class NodeHostingTrafficAdjustment(Base):
     actual_bytes = Column(BigInteger, nullable=False)
     delta_bytes = Column(BigInteger, nullable=False)
     reason = Column(String(500), nullable=False)
-    created_at = Column(DateTime, nullable=False, index=True)  # UTC
-    cancelled_at = Column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)  # UTC
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     cancel_reason = Column(String(500), nullable=True)
 
 
@@ -967,7 +1096,7 @@ class NodeHostingNicDaily(Base):
     id = Column(Integer, primary_key=True)
     node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False, index=True)
     node = relationship("Node", back_populates="hosting_nic_daily")
-    day = Column(Date, nullable=False, index=True)
+    day: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     used_bytes = Column(BigInteger, nullable=False, default=0, server_default=text("0"))
     updated_at = Column(DateTime, nullable=True)
 
@@ -994,3 +1123,110 @@ class NotificationReminder(Base):
     threshold = Column(Integer, nullable=True)
     expires_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class LocationRefreshLock(Base):
+    __tablename__ = "location_refresh_lock"
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+
+class LocationMembership(Base):
+    """Observed audience membership intervals. Keep historical IDs after deletion."""
+
+    __tablename__ = "location_memberships"
+    __table_args__ = (
+        Index("ix_location_audience_node", "bot_id", "node_id", "valid_until", "valid_from"),
+        Index("ix_location_active", "valid_until"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    bot_id: Mapped[int]
+    host_id: Mapped[int]
+    source_host_id: Mapped[int]
+    node_id: Mapped[int | None]
+    address: Mapped[str] = mapped_column(Text)
+    remark: Mapped[str] = mapped_column(Text)
+    source_name: Mapped[str] = mapped_column(Text)
+    inbound: Mapped[str] = mapped_column(Text)
+    source_inbound: Mapped[str] = mapped_column(Text)
+    composite: Mapped[bool]
+    valid_from: Mapped[datetime] = mapped_column(DateTime().with_variant(DATETIME(fsp=6), "mysql"))
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime().with_variant(DATETIME(fsp=6), "mysql"))
+
+
+class PilotOperation(Base):
+    """Исторические снимки идентификаторов сохраняются после удаления нод."""
+
+    __tablename__ = "haproxy_pilot_operations"
+    __table_args__ = (Index("ix_pilot_node_time", "node_id", "created_at", "operation_id"),)
+
+    operation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    node_id: Mapped[int] = mapped_column(Integer)
+    # NULL завершённых строк совместим с уникальным индексом в MySQL и SQLite.
+    pending_node_id: Mapped[int | None] = mapped_column(Integer, unique=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime)
+    endpoint: Mapped[dict] = mapped_column(JSON)
+    operator: Mapped[str] = mapped_column(String(256))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime().with_variant(DATETIME(fsp=6), "mysql"), default=datetime.utcnow
+    )
+    expected_revision: Mapped[int] = mapped_column(Integer)
+    target: Mapped[str] = mapped_column(String(256))
+    enabled: Mapped[bool] = mapped_column(Boolean)
+    target_address: Mapped[str] = mapped_column(String(256))
+    target_port: Mapped[int] = mapped_column(Integer)
+    exit_node_id: Mapped[int] = mapped_column(Integer)
+    inbound_tag: Mapped[str] = mapped_column(String(256))
+    outcome: Mapped[str] = mapped_column(String(24))
+    revision: Mapped[int | None] = mapped_column(Integer)
+    detail: Mapped[str] = mapped_column(Text)
+
+
+class TorrentIdentity(Base):
+    __tablename__ = "torrent_identities"
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    host_id = Column(Integer, ForeignKey("hosts.id", ondelete="CASCADE"), primary_key=True)
+    route_key = Column(String(64), primary_key=True)
+    uuid = Column(String(36), nullable=False, unique=True)
+    email = Column(String(48), nullable=False, unique=True)
+
+
+class TorrentEvent(Base):
+    __tablename__ = "torrent_events"
+    node_id = Column(Integer, primary_key=True)
+    event_id = Column(String(36), primary_key=True)
+    generation = Column(String(64), nullable=False)
+    observed_at = Column(DateTime, nullable=False, index=True)
+    reason = Column(String(16), nullable=False)
+    result = Column(String(64), nullable=False)
+    user_id = Column(Integer)
+    host_id = Column(Integer)
+
+
+class TorrentRestriction(Base):
+    __tablename__ = "torrent_restrictions"
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    host_id: Mapped[int] = mapped_column(Integer, ForeignKey("hosts.id", ondelete="CASCADE"), primary_key=True)
+    blocked_until: Mapped[datetime] = mapped_column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=False)
+    disconnect_until = Column(BigInteger, nullable=True)
+    revision = Column(Integer, nullable=False)
+    targets = Column(JSON, nullable=False)
+    state = Column(String(24), nullable=False)
+    reason = Column(String(16), nullable=False)
+    history_id = Column(String(36), nullable=True, index=True, unique=True)
+
+
+class TorrentHistory(Base):
+    """History outlives removal of users and locations. Only early release updates it."""
+
+    __tablename__ = "torrent_history"
+    __table_args__ = (Index("ix_torrent_history_sort", "sort_at", "id"),)
+    id = Column(String(36), primary_key=True)
+    user_id = Column(Integer, nullable=False)
+    host_id = Column(Integer, nullable=False)
+    username = Column(String(64), nullable=False)
+    location = Column(String(256), nullable=False)
+    reason = Column(String(16), nullable=False)
+    sort_at = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=False)
+    started_at = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"))
+    until = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=False)
+    released_at = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"))

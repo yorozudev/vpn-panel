@@ -4,10 +4,12 @@ from app import __version__, xray
 from app.db import Session, crud, get_db
 from app.models.admin import Admin
 from app.models.host_injection import InjectionPreview, InjectionPreviewRequest
-from app.models.proxy import ProxyHost, ProxyInbound, ProxyTypes
+from app.models.proxy import ManagedHostOption, ProxyHost, ProxyInbound, ProxyTypes
 from app.models.system import SystemStats
 from app.models.user import UserStatus
 from app.services import xray_templates as xray_templates_service
+from app.services.address_history import LocationComposition, location_members
+from app.services.managed_host_routes import list_host_options
 from app.utils import responses
 from app.utils.system import cpu_usage, memory_usage, realtime_bandwidth
 
@@ -22,6 +24,21 @@ def preview_host_injection(
 ):
     del admin
     return xray_templates_service.preview_injection(db, payload, set(xray.config.inbounds_by_tag))
+
+
+@router.get("/hosts/{host_id}/composition", response_model=LocationComposition)
+def inspect_host_composition(
+    host_id: int,
+    bot_username: str | None = None,
+    db: Session = Depends(get_db),
+    admin: Admin = Depends(Admin.check_sudo_admin),
+):
+    if bot_username is not None and crud.get_bot(db, bot_username) is None:
+        raise HTTPException(status_code=404, detail="Unknown bot")
+    locations = location_members(db, bot_username, set(xray.config.inbounds_by_tag), set(), inspect_host_id=host_id)
+    if not locations:
+        raise HTTPException(status_code=404, detail="Location unavailable")
+    return locations[0]
 
 
 @router.get("/system", response_model=SystemStats)
@@ -67,14 +84,16 @@ def get_inbounds(admin: Admin = Depends(Admin.get_current)):
     return xray.config.inbounds_by_protocol
 
 
-def _host_response(db):
+def _host_response(db, *, exclude_placeholders: bool = False, exclude_hidden: bool = False):
     from app.xray.host_injection import template_injection
 
     lookup = xray_templates_service.build_template_lookup(xray_templates_service.get_active_bodies(db))
-    result = {}
+    result: dict[str, list[ProxyHost]] = {}
     for tag in xray.config.inbounds_by_tag:
         result[tag] = []
         for host in crud.get_hosts(db, tag):
+            if (exclude_placeholders and host.is_placeholder) or (exclude_hidden and host.is_hidden):
+                continue
             view = ProxyHost.model_validate(host)
             try:
                 view.template_injection = template_injection(lookup(host.client_config_id))
@@ -85,10 +104,20 @@ def _host_response(db):
     return result
 
 
+@router.get("/managed-routes/host-options", response_model=list[ManagedHostOption])
+def managed_route_host_options(db: Session = Depends(get_db), admin: Admin = Depends(Admin.check_sudo_admin)):
+    return list_host_options(db)
+
+
 @router.get("/hosts", response_model=dict[str, list[ProxyHost]], responses={403: responses._403})
-def get_hosts(db: Session = Depends(get_db), admin: Admin = Depends(Admin.check_sudo_admin)):
+def get_hosts(
+    exclude_placeholders: bool = False,
+    exclude_hidden: bool = False,
+    db: Session = Depends(get_db),
+    admin: Admin = Depends(Admin.check_sudo_admin),
+):
     """Get a list of proxy hosts grouped by inbound tag."""
-    return _host_response(db)
+    return _host_response(db, exclude_placeholders=exclude_placeholders, exclude_hidden=exclude_hidden)
 
 
 @router.put("/hosts", response_model=dict[str, list[ProxyHost]], responses={403: responses._403})
@@ -105,7 +134,9 @@ def modify_hosts(
     try:
         for hosts in modified_hosts.values():
             for host in hosts:
-                xray_templates_service.assert_config_exists(db, host.client_config_id)
+                if host.is_placeholder:
+                    continue
+                xray_templates_service.assert_host_config_assignment(db, host.id, host.client_config_id)
     except xray_templates_service.XrayTemplateError as exc:
         raise HTTPException(status_code=422, detail={"client_config_id": str(exc)}) from exc
 

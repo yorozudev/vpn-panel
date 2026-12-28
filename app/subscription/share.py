@@ -1,6 +1,6 @@
 import base64
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from datetime import datetime as dt
 from datetime import timedelta
@@ -11,8 +11,10 @@ from jdatetime import date as jd
 from app import xray
 from app.subscription.address_context import AddressContext
 from app.subscription.bs_context import ZERO_STUB, BsContext, StubEndpoint
-from app.subscription.host_candidates import compose_endpoints, prepare_candidates
+from app.subscription.host_candidates import Endpoint, compose_endpoints, prepare_candidates
+from app.subscription.torrent_context import TorrentContext
 from app.utils.system import get_public_ip, get_public_ipv6, readable_size
+from app.xray.host_balancer import proxy_outbound_tag
 from app.xray.host_injection import InjectionError
 
 from . import *
@@ -82,6 +84,8 @@ def _render(
     subset: AddressContext | None = None,
     bs_usage_suffix: Callable[[], str] | None = None,
     template_for: Callable[[dict], dict] | None = None,
+    per_tunnel: bool = False,
+    torrent: TorrentContext | None = None,
 ) -> list | str:
     """Единая точка рендера: формат → класс конфига → process_inbounds_and_tags.
 
@@ -104,6 +108,8 @@ def _render(
         subset=subset,
         bs_usage_suffix=bs_usage_suffix,
         template_for=template_for,
+        per_tunnel=per_tunnel,
+        torrent=torrent,
     )
 
 
@@ -115,6 +121,7 @@ def generate_v2ray_links(
     bs: BsContext | None = None,
     stub: StubEndpoint | None = None,
     subset: AddressContext | None = None,
+    torrent: TorrentContext | None = None,
 ) -> list:
     from app.services.xray_templates import build_template_lookup, get_cached_active_bodies
 
@@ -131,6 +138,7 @@ def generate_v2ray_links(
             stub=stub,
             subset=subset,
             template_for=lambda host: lookup(host.get("client_config_id")),
+            torrent=torrent,
         ),
     )
 
@@ -150,8 +158,10 @@ def generate_subscription(
     db: "Session | None" = None,
     subset: AddressContext | None = None,
     bs_usage_suffix: Callable[[], str] | None = None,
+    torrent: TorrentContext | None = None,
 ) -> str:
     bs = bs or BsContext.empty()
+    torrent = torrent or TorrentContext.empty()
     from app.models.settings import overlay_subscription_messages
     from config import USE_CUSTOM_JSON_DEFAULT
 
@@ -282,6 +292,7 @@ def generate_subscription(
                 subset=subset,
                 bs_usage_suffix=bs_usage_suffix,
                 template_for=lambda host: template_lookup(host.get("client_config_id")),
+                torrent=torrent,
             ),
         )
         if device_limit_links:
@@ -301,6 +312,7 @@ def generate_subscription(
                 subset=subset,
                 bs_usage_suffix=bs_usage_suffix,
                 template_for=lambda host: template_lookup(host.get("client_config_id")),
+                torrent=torrent,
             ),
         )
     elif render_format == "v2ray-json":
@@ -339,9 +351,11 @@ def generate_subscription(
                 bs=bs,
                 stub=stub,
                 conf=conf,
+                per_tunnel=resolved_settings.get("subscription_delivery_mode") == "per_tunnel",
                 subset=subset,
                 bs_usage_suffix=bs_usage_suffix,
                 template_for=lambda host: template_lookup(host.get("client_config_id")),
+                torrent=torrent,
             ),
         )
     else:
@@ -446,6 +460,7 @@ def setup_format_variables(extra_data: dict) -> dict:
             "STATUS_EMOJI": status_emoji,
             "STATUS_TEXT": status_text,
             "BOT_USERNAME": extra_data.get("bot_username"),
+            "LEGACY_PANEL_ACCESS": extra_data.get("legacy_panel_access", False),
         },
     )
 
@@ -468,8 +483,11 @@ def process_inbounds_and_tags(
     subset: AddressContext | None = None,
     bs_usage_suffix: Callable[[], str] | None = None,
     template_for: Callable[[dict], dict] | None = None,
+    per_tunnel: bool = False,
+    torrent: TorrentContext | None = None,
 ) -> list | str:
     bs = bs or BsContext.empty()
+    torrent = torrent or TorrentContext.empty()
     stub = stub or ZERO_STUB
     if template_for is None:
         template_for = (
@@ -477,17 +495,23 @@ def process_inbounds_and_tags(
             if isinstance(conf, V2rayJsonConfig)
             else (lambda _host: {})
         )
+    hosts_by_tag = xray.hosts
+    if not hosts_by_tag:
+        hosts_by_tag.update()
     candidates = prepare_candidates(
         inbounds,
         proxies,
         format_variables,
         inbounds_by_tag=xray.config.inbounds_by_tag,
-        hosts_by_tag=xray.hosts,
+        hosts_by_tag=hosts_by_tag,
         is_json=isinstance(conf, V2rayJsonConfig),
         template_for=template_for,
         bs=bs,
         stub=stub,
-        subset=subset,
+        per_tunnel=per_tunnel,
+        subset=None if per_tunnel else subset,
+        panel_bot_count=getattr(xray, "panel_bot_count", None),
+        torrent=torrent,
     )
     bs_usage_label = None
 
@@ -504,27 +528,115 @@ def process_inbounds_and_tags(
         return int(order) if order is not None else 0
 
     candidates.sort(key=_candidate_order)
+    probe_names = {item["host"].get("id"): item["remark"] for item in candidates} if per_tunnel else {}
+    probe_profiles: dict[str, list[tuple[dict, str]]] = defaultdict(list)
 
     for item in candidates:
         if item["host"].get("is_hidden"):
+            continue
+        if per_tunnel and isinstance(conf, V2rayJsonConfig):
+            if item.get("is_placeholder") or (item["injection"] is None and item["blocked"]):
+                continue
+            try:
+                if item.get("torrent_blocked"):
+                    conf.add_blocked(torrent.stub_text, stub)
+                    continue
+                if item["injection"] is None:
+                    selected = [
+                        (proxy_outbound_tag(index), endpoint) for index, endpoint in enumerate(item["endpoints"])
+                    ]
+                else:
+                    selected, _, _, source_torrent = compose_endpoints(item, candidates)
+                    if source_torrent:
+                        conf.add_blocked(torrent.stub_text, stub)
+                        continue
+            except InjectionError as exc:
+                logger.warning("Host %s: %s", item["host"].get("id"), exc.code)
+                continue
+            if not selected:
+                logger.warning("Host %s: no available probe endpoints", item["host"].get("id"))
+            members: dict[tuple[int | None, str], tuple[str, Endpoint]] = {}
+            for tag, endpoint in selected:
+                if endpoint.denied:
+                    continue
+                members.setdefault((endpoint.host_id, endpoint.address), (tag, endpoint))
+            address_counts = Counter(host_id for host_id, _ in members)
+            participants = {tag for tag, _ in selected}
+            for tag, endpoint in members.values():
+                name = probe_names.get(endpoint.host_id, item["remark"])
+                if address_counts[endpoint.host_id] > 1:
+                    name = (
+                        f"{name} · {endpoint.address}"
+                        if item["injection"] is not None
+                        else f"{name} · {endpoint.host_id} · {endpoint.address}"
+                    )
+                try:
+                    profile = conf.add_probe_endpoint(
+                        name,
+                        tag,
+                        endpoint,
+                        item["host"].get("client_config_id"),
+                        participants,
+                        item["balancing"],
+                        composed=item["injection"] is not None,
+                    )
+                except InjectionError as exc:
+                    logger.warning("Host %s: %s", item["host"].get("id"), exc.code)
+                    continue
+                context = f"{item['remark']} · {item['host'].get('id')}/{endpoint.host_id}"
+                probe_profiles[name].append((profile, context))
+            continue
+        if item.get("is_placeholder"):
+            from app.subscription.sub_stub import add_information_placeholder
+
+            add_information_placeholder(conf, item["remark"])
+            continue
+        if item.get("torrent_blocked") and item.get("injection") is None:
+            item["host_inbound"]["port"] = stub.port
+            conf.add(
+                remark=torrent.stub_text,
+                address=stub.address,
+                inbound=item["host_inbound"],
+                settings=item["settings"],
+            )
             continue
         if item["injection"] is not None:
             if not isinstance(conf, V2rayJsonConfig):
                 continue
             try:
-                endpoints, is_bs, all_blocked = compose_endpoints(item, candidates)
+                if item.get("torrent_blocked"):
+                    conf.add_blocked(torrent.stub_text, stub)
+                    continue
+                targets = getattr(subset, "tunnel_pins", {}).get(item["host"].get("id"))
+                endpoints, is_bs, all_blocked, source_torrent = compose_endpoints(item, candidates, targets=targets)
+                if source_torrent:
+                    conf.add_blocked(torrent.stub_text, stub)
+                    continue
+                if targets and not endpoints:
+                    endpoints, is_bs, all_blocked, source_torrent = compose_endpoints(item, candidates)
+                    if source_torrent:
+                        conf.add_blocked(torrent.stub_text, stub)
+                        continue
                 if not endpoints:
                     if all_blocked:
                         conf.add_blocked(bs.stub_text, stub)
                     else:
                         logger.warning("Host %s: empty_injection", item["host"].get("id"))
                     continue
-                conf.add_composed(
-                    with_bs_label(item["remark"], is_bs),
-                    endpoints,
-                    item["host"].get("client_config_id"),
-                    item["balancing"],
-                )
+                remark = with_bs_label(item["remark"], is_bs)
+                config_id = item["host"].get("client_config_id")
+                try:
+                    conf.add_composed(remark, endpoints, config_id, item["balancing"])
+                except InjectionError as exc:
+                    if not targets or exc.code not in {"empty_balancer_selector", "unresolved_outbound_tag"}:
+                        raise
+                    # Manual routing may refer to multiple named tags even for a
+                    # single pinned transport. Keep those aliases inside the pin.
+                    original, _, _, _ = compose_endpoints(item, candidates)
+                    aliases = dict(endpoints)
+                    for index, (tag, _) in enumerate(original):
+                        aliases.setdefault(tag, endpoints[index % len(endpoints)][1])
+                    conf.add_composed(remark, list(aliases.items()), config_id, item["balancing"])
             except InjectionError as exc:
                 logger.warning("Host %s: %s", item["host"].get("id"), exc.code)
             continue
@@ -557,4 +669,8 @@ def process_inbounds_and_tags(
                 **item["add_kwargs"],
             )
 
+    for name, profiles in probe_profiles.items():
+        if len(profiles) > 1:
+            for profile, context in profiles:
+                profile["remarks"] = f"{name} · {context}"
     return conf.render(reverse=reverse)

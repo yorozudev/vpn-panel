@@ -56,6 +56,7 @@ def create_bot(
     del admin
     try:
         bot = crud.create_bot(db, payload.username, payload.title, payload.web_url)
+        xray.hosts.update()
         return _bot_response(db, bot)
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err))
@@ -162,6 +163,10 @@ def update_bot_settings(
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
     data = payload.model_dump()
+    if "subscription_delivery_mode" not in payload.model_fields_set:
+        data["subscription_delivery_mode"] = (bot.settings.data if bot.settings else {}).get(
+            "subscription_delivery_mode", "standard"
+        )
     try:
         managed_svc.ensure_bot_settings_update_allowed(db, bot, data)
     except managed_svc.ManagedFieldChangeError:
