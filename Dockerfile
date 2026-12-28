@@ -13,6 +13,7 @@ RUN VITE_BASE_API=/api/ npm run build -- --outDir build --assetsDir statics \
 # Stage 2: Python dependencies + xray
 FROM python:${PYTHON_VERSION}-slim AS build
 ARG XRAY_VERSION
+ARG TARGETARCH
 ENV PYTHONUNBUFFERED=1
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
@@ -22,8 +23,23 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        build-essential gcc python3-dev libpq-dev curl unzip ca-certificates \
     && update-ca-certificates \
-    && curl -fsSL https://github.com/npvpn/Marzban-scripts/raw/master/install_latest_xray.sh | bash -s -- "$XRAY_VERSION" \
-    && rm -rf /var/lib/apt/lists/*
+    && case "$TARGETARCH" in \
+         amd64) xray_arch="64" ;; \
+         arm64) xray_arch="arm64-v8a" ;; \
+         *) echo "Unsupported Xray architecture: $TARGETARCH" >&2; exit 1 ;; \
+       esac \
+    && curl -fSL --retry 3 \
+       "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-${xray_arch}.zip" \
+       -o /tmp/xray.zip \
+    && unzip -q /tmp/xray.zip -d /tmp/xray \
+    && install -m 755 /tmp/xray/xray /usr/local/bin/xray \
+    && install -d /usr/local/share/xray \
+    && install -m 644 /tmp/xray/geoip.dat /usr/local/share/xray/geoip.dat \
+    && install -m 644 /tmp/xray/geosite.dat /usr/local/share/xray/geosite.dat \
+    && /usr/local/bin/xray version \
+    && test -s /usr/local/share/xray/geoip.dat \
+    && test -s /usr/local/share/xray/geosite.dat \
+    && rm -rf /tmp/xray /tmp/xray.zip /var/lib/apt/lists/*
 
 ENV UV_PROJECT_ENVIRONMENT=/code/.venv
 COPY pyproject.toml uv.lock /code/
