@@ -154,6 +154,9 @@ def test_qr_scripts_load_before_alpine():
         "clientApps.show_app_store_notice !== false && (currentPlatform === 'ios' || currentPlatform === 'macos')"
     )
     assert 'href="https://happ.info/ru/apple-region/"' in notice.group(2)
+    # Блок notice должен закрываться до platform install; иначе все последующие <main>
+    # попадают внутрь скрытого template и «Тариф»/«Устройства» остаются пустыми.
+    assert '<template x-if="currentPlatform' not in notice.group(2)
     assert html.index('class="setup-notice"') < html.index('class="app-chips"')
     order = [html.index(name) for name in ("vendor/js/qrcode.min.js", "scripts/qr-code.js", "vendor/js/alpinejs.js")]
     assert order == sorted(order)
