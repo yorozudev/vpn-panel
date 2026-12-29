@@ -7,8 +7,9 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import func
+from sqlalchemy.orm import selectinload
 
-from app.db.models import CascadeRoute, Node, NodeDeviceUsage, UserDevice
+from app.db.models import CascadeRoute, Node, NodeDeviceUsage, ProxyInbound, UserDevice
 
 _DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -63,13 +64,27 @@ def get_device_analytics(db, user_id: int, start: str = "", end: str = "") -> di
         .group_by(NodeDeviceUsage.device_id, NodeDeviceUsage.node_id)
         .all()
     )
-    nodes = {int(node.id): str(node.name) for node in db.query(Node).all()}
+    node_rows = db.query(Node).options(selectinload(Node.inbounds).selectinload(ProxyInbound.hosts)).all()
+    remarks_by_node: dict[int, set[str]] = {}
+    remarks_by_inbound: dict[str, set[str]] = {}
+    for node in node_rows:
+        node_id = int(node.id)
+        remarks_by_node[node_id] = set()
+        for inbound in node.inbounds:
+            remarks = {host.remark.strip() for host in inbound.hosts if host.remark and host.remark.strip()}
+            remarks_by_inbound.setdefault(str(inbound.tag), set()).update(remarks)
+            remarks_by_node[node_id].update(remarks)
+
     routes = db.query(CascadeRoute).all()
     entries_by_exit: dict[int, set[str]] = {}
     for route in routes:
-        entry_name = nodes.get(int(route.entry_node_id))
-        if entry_name:
-            entries_by_exit.setdefault(int(route.exit_node_id), set()).add(entry_name)
+        entry_id = int(route.entry_node_id)
+        # Публичный remark именно Entry-inbound'а. Node.name и служебные
+        # BS/владельческие названия в subscription API не возвращаются.
+        entry_names = remarks_by_inbound.get(str(route.entry_inbound_tag), set())
+        if not entry_names:
+            entry_names = {f"Локация #{entry_id}"}
+        entries_by_exit.setdefault(int(route.exit_node_id), set()).update(entry_names)
 
     rows = []
     for usage in usages:
@@ -80,15 +95,17 @@ def get_device_analytics(db, user_id: int, start: str = "", end: str = "") -> di
         node_id = int(usage.node_id) if usage.node_id is not None else None
         entry_names = sorted(entries_by_exit.get(node_id, ())) if node_id is not None else []
         if entry_names:
-            # Показываем фактический Exit, а Entry оставляем пояснением маршрута.
-            # Общий Exit нескольких входов возвращается одной строкой без копий.
-            exit_name = nodes.get(node_id, "Удалённая exit-нода")
-            node_name = f"{exit_name} — через {' / '.join(entry_names)}"
+            # Строка содержит трафик Exit (node_id), но показывает только
+            # публичные remark Entry-хостов. Общий Exit не дублируется.
+            node_name = " / ".join(entry_names)
             ambiguous = len(entry_names) > 1
         else:
-            # Entry без маршрута сюда не записывается: строка означает только
-            # собственную direct-дельту этой ноды, а не fallback каскада.
-            node_name = nodes.get(node_id, "Локальная нода" if node_id is None else "Удалённая нода")
+            direct_names = remarks_by_node.get(node_id, set()) if node_id is not None else set()
+            node_name = (
+                " / ".join(sorted(direct_names))
+                if direct_names
+                else ("Локальная нода" if node_id is None else f"Локация #{node_id}")
+            )
             ambiguous = False
         rows.append(
             {

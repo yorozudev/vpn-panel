@@ -21,7 +21,7 @@ _share_stub.generate_v2ray_links = lambda *args, **kwargs: []
 sys.modules.setdefault("app.subscription.share", _share_stub)
 
 from app.db.base import Base
-from app.db.models import CascadeRoute, Node, NodeDeviceUsage, User, UserDevice
+from app.db.models import CascadeRoute, Node, NodeDeviceUsage, ProxyHost, ProxyInbound, User, UserDevice
 from app.subscription.device_analytics import get_device_analytics
 from app.subscription.user_info import devices_json
 
@@ -46,17 +46,26 @@ def db():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     with Session(engine) as session:
+        direct_node = Node(id=100, name="Болгария (ishosting, БС)", address="127.0.0.1", port=1, api_port=2)
+        entry_node = Node(id=200, name="🇷🇺 Москва", address="127.0.0.2", port=1, api_port=2)
+        exit_node = Node(id=201, name="🇩🇪 Германия", address="127.0.0.3", port=1, api_port=2)
         session.add_all(
             [
                 User(id=1, username="first"),
                 User(id=2, username="second"),
                 UserDevice(id=11, user_id=1, hwid="hwid-1", device_model="iPhone"),
                 UserDevice(id=22, user_id=2, hwid="hwid-2", device_model="Pixel"),
-                Node(id=100, name="Direct", address="127.0.0.1", port=1, api_port=2),
-                Node(id=200, name="🇷🇺 Москва", address="127.0.0.2", port=1, api_port=2),
-                Node(id=201, name="🇩🇪 Германия", address="127.0.0.3", port=1, api_port=2),
+                direct_node,
+                entry_node,
+                exit_node,
             ]
         )
+        direct_inbound = ProxyInbound(tag="direct")
+        direct_inbound.hosts.append(ProxyHost(remark="🇷🇺⚡️Обход глушилок #1", address="public-direct"))
+        entry_inbound = ProxyInbound(tag="entry")
+        entry_inbound.hosts.append(ProxyHost(remark="🇩🇪 Германия (Франкфурт)", address="public-entry"))
+        direct_node.inbounds.append(direct_inbound)
+        entry_node.inbounds.append(entry_inbound)
         session.commit()
         yield session
     engine.dispose()
@@ -270,16 +279,22 @@ def test_direct_and_cascade_analytics_use_exit_usage_once(db):
     assert result["total_traffic"] == 1349
     assert len(result["rows"]) == 3
     cascade = next(row for row in result["rows"] if row["node_id"] == 201)
-    assert cascade["node_name"] == "🇩🇪 Германия — через 🇷🇺 Москва"
+    assert cascade["node_id"] == 201 and cascade["node_name"] == "🇩🇪 Германия (Франкфурт)"
     assert cascade["used_traffic"] == 250 and cascade["cascade"] is True
-    direct = next(row for row in result["rows"] if row["node_id"] == 200)
-    assert direct["node_name"] == "🇷🇺 Москва"
-    assert direct["used_traffic"] == 999 and direct["cascade"] is False
+    direct = next(row for row in result["rows"] if row["node_id"] == 100)
+    assert direct["node_name"] == "🇷🇺⚡️Обход глушилок #1"
+    assert direct["used_traffic"] == 100 and direct["cascade"] is False
+    serialized = str(result)
+    assert "ishosting" not in serialized and "Болгария" not in serialized and "🇷🇺 Москва" not in serialized
 
 
 def test_shared_exit_is_not_duplicated_between_entries(db):
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0, tzinfo=None)
-    db.add(Node(id=202, name="Second entry", address="127.0.0.4", port=1, api_port=2))
+    second_entry = Node(id=202, name="Second entry", address="127.0.0.4", port=1, api_port=2)
+    second_inbound = ProxyInbound(tag="b")
+    second_inbound.hosts.append(ProxyHost(remark="Вторая публичная локация", address="public-second"))
+    second_entry.inbounds.append(second_inbound)
+    db.add(second_entry)
     db.add_all(
         [
             CascadeRoute(entry_node_id=200, exit_node_id=201, entry_inbound_tag="a", cascade_inbound_tag="x"),
@@ -291,7 +306,8 @@ def test_shared_exit_is_not_duplicated_between_entries(db):
     result = get_device_analytics(db, 1, now.date().isoformat(), now.date().isoformat())
     assert len(result["rows"]) == 1 and result["total_traffic"] == 250
     assert result["rows"][0]["cascade_ambiguous"] is True
-    assert "Second entry" in result["rows"][0]["node_name"]
+    assert "Вторая публичная локация" in result["rows"][0]["node_name"]
+    assert "Second entry" not in str(result)
 
 
 def test_analytics_rejects_invalid_or_reversed_dates(db):
