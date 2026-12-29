@@ -44,7 +44,7 @@ routers: list[APIRouter] = [
     torrent_block.router,  # type: ignore[has-type]
     system.router,
     user_template.router,
-    user.router,
+    user.router,  # type: ignore[has-type]
     user_transfer.router,
     user_activity.router,
     haproxy_pilot.router,

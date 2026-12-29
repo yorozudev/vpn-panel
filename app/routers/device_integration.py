@@ -83,7 +83,7 @@ def rename_device(
     if device is None:
         # Одинаковый ответ для чужого и несуществующего устройства.
         raise HTTPException(status_code=404, detail="Device not found")
-    device.name = normalize_device_name(payload.name)
+    setattr(device, "name", normalize_device_name(payload.name))
     db.commit()
     db.refresh(device)
     return public_device(device)

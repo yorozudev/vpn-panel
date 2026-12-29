@@ -420,7 +420,7 @@ def user_get_analytics(
     end: str = "",
     db: Session = Depends(get_db),
 ):
-    return get_device_analytics(db, cast(int, dbuser.id), start, end)
+    return get_device_analytics(db, cast(int, cast(User, dbuser).id), start, end)
 
 
 @router.get("/{token}/devices/{device_id}/revoke", include_in_schema=False)

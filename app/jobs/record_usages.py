@@ -148,7 +148,7 @@ def record_device_stats(params: list, node_id: int | None, consumption_factor: f
     with GetDB() as db:
         # Как и NodeUserUsage, строка часа создаётся заранее. INSERT IGNORE
         # защищает MySQL от параллельных writer'ов; legacy без device_id сюда не попадает.
-        select_stmt = select(NodeDeviceUsage.device_id, NodeDeviceUsage.node_id).where(
+        select_stmt: Any = select(NodeDeviceUsage.device_id, NodeDeviceUsage.node_id).where(
             and_(NodeDeviceUsage.created_at == created_at, NodeDeviceUsage.node_id == node_id)
         )
         existing = {(int(row.device_id), row.node_id) for row in db.execute(select_stmt)}
@@ -157,6 +157,7 @@ def record_device_stats(params: list, node_id: int | None, consumption_factor: f
             for value in values
             if (value["device_id"], node_id) not in existing
         ]
+        stmt: Any
         if to_insert:
             stmt = insert(NodeDeviceUsage).values(
                 device_id=bindparam("b_device_id"),
