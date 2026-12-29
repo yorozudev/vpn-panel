@@ -130,7 +130,7 @@ def record_user_stats(params: list, node_id: int | None, consumption_factor: flo
 
 def record_device_stats(params: list, node_id: int | None, consumption_factor: float = 1):
     """Сохранить device_id из текущего snapshot без дополнительных обращений к Xray."""
-        values = [
+    values = [
         {
             "uid": int(p["uid"]),
             "device_id": int(p["device_id"]),
