@@ -298,9 +298,11 @@ def test_apple_install_instructions_differ_for_ios_and_macos():
         < ios.index("снова войдите в основной")
     )
     assert "happ-instrukciya-720x1280-web.mp4" in ios
-    assert "installButtonLabel(app, link, kind)" in ios
-    assert "kind === 'site'" in ios
-    assert "siteLinkAsIcon(app)" in ios
+    assert "iosPrimaryOptions" in ios and "iosAlternativeOptions" in ios
+    assert "link.label" in ios
+    assert "link.kind === 'site'" in ios
+    assert "option.officialSite" in ios
+    assert ":aria-controls=\"'ios-store-' + option.app.id\"" in ios
     assert "installButtonLabel" not in macos
     assert "siteLinkAsIcon" not in macos
 

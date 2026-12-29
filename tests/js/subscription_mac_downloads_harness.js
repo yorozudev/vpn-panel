@@ -91,6 +91,43 @@ async function verify() {
   const happWithCustomDownload = createScenario([extensionlessUrl], 'happ').state.macPrimaryOptions[0];
   assert.deepEqual(urls(happWithCustomDownload.direct), [extensionlessUrl]);
   assert.equal(happWithCustomDownload.officialSite, withoutSite.officialSite);
+
+  const ios = createScenario([]).state;
+  ios.selectedOs = ios.osOptions.find((os) => os.platform === 'ios').id;
+  ios.clientApps = {
+    platforms: {
+      ios: {
+        primary: {
+          id: 'app4',
+          name: 'DoDo App',
+          scheme: 'dodo',
+          install: [
+            { region: 'ru', url: ruStore },
+            { region: 'global', url: globalStore },
+            { url: configuredSite },
+            { url: extensionlessUrl },
+          ],
+        },
+      },
+    },
+  };
+  const iosOptions = ios.iosPrimaryOptions[0];
+  assert.deepEqual(urls(iosOptions.store), [ruStore, globalStore]);
+  assert.deepEqual(Array.from(iosOptions.store, (link) => link.label), [
+    'App Store (Россия)',
+    'App Store (другие страны)',
+  ]);
+  assert.deepEqual(urls(iosOptions.direct), [configuredSite, extensionlessUrl]);
+  assert.equal(iosOptions.officialSite, undefined);
+  iosOptions.app.install = iosOptions.app.install.filter((link) => link.url !== extensionlessUrl);
+  const iosWithOfficialSite = ios.iosPrimaryOptions[0];
+  assert.deepEqual(urls(iosWithOfficialSite.direct), []);
+  assert.equal(iosWithOfficialSite.officialSite, configuredSite);
+  assert.equal(ios.macMenuOpen(iosWithOfficialSite.app, 'store'), false);
+  ios.toggleMacMenu(iosWithOfficialSite.app, 'store');
+  assert.equal(ios.macMenuOpen(iosWithOfficialSite.app, 'store'), true);
+  ios.toggleMacMenu(iosWithOfficialSite.app, 'store');
+  assert.equal(ios.macMenuOpen(iosWithOfficialSite.app, 'store'), false);
 }
 
 verify().catch((error) => {

@@ -39,3 +39,17 @@ def test_app_store_notice_respects_setting_and_supports_cached_legacy_payload():
     assert (
         "clientApps.show_app_store_notice !== false && (currentPlatform === 'ios' || currentPlatform === 'macos')"
     ) in template
+
+
+def test_ios_app_store_menu_and_apple_notice_switch():
+    template = TEMPLATE.read_text(encoding="utf-8")
+    apple = (TEMPLATE.parent / "apple-install.html").read_text(encoding="utf-8")
+
+    assert "get iosPrimaryOptions()" in template
+    assert "get iosAlternativeOptions()" in template
+    assert "store.push({ url: link.url, label: this.downloadLabel('App Store', link.region) })" in template
+    assert ":aria-controls=\"'ios-store-' + option.app.id\"" in apple
+    assert ":id=\"'ios-store-' + option.app.id\"" in apple
+    assert 'x-for="link in option.direct"' in apple
+    assert "app_icon('option.app')" in apple
+    assert apple.count('<template x-if="clientApps.show_app_store_notice !== false">') == 2
