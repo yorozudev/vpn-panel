@@ -87,6 +87,30 @@ def test_integration_auth_rename_and_ownership(db, monkeypatch):
     assert reset["name"] == "" and db.get(UserDevice, 11).name is None
 
 
+def test_integration_delete_unlinks_device_and_emits_existing_event(db, monkeypatch):
+    integration = load_integration()
+    events = []
+    monkeypatch.setattr(integration.crud, "_emit_device_change", lambda *args: events.append(args))
+    device = db.get(UserDevice, 11)
+    device.status = "active"
+    db.commit()
+
+    assert integration.delete_device(1, 11, db) is None
+    assert db.get(UserDevice, 11).status == "unlinked"
+    assert integration.list_devices(1, db) == {"devices": []}
+    assert events[-1][0] == "device.deleted" and events[-1][1] == 1
+    assert events[-1][2]["id"] == 11 and events[-1][2]["status"] == "unlinked"
+
+    with pytest.raises(HTTPException) as error:
+        integration.delete_device(1, 11, db)
+    assert error.value.status_code == 404
+
+    with pytest.raises(HTTPException) as error:
+        integration.delete_device(1, 22, db)
+    assert error.value.status_code == 404
+    assert db.get(UserDevice, 22).status != "unlinked"
+
+
 def test_integration_disabled_and_name_validation(db, monkeypatch):
     integration = load_integration()
     monkeypatch.setattr(integration, "INTEGRATION_API_TOKEN", "")

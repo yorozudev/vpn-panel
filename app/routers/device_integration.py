@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.db import get_db
+from app.db import crud, get_db
 from app.db.models import User, UserDevice
 from app.utils.device_events import device_snapshot, emit_device_change
 from config import INTEGRATION_API_TOKEN
@@ -83,3 +83,26 @@ def rename_device(
     if before != device_snapshot(device):
         emit_device_change("device.updated", user_id, device)
     return public_device(device)
+
+
+@router.delete("/users/{user_id}/devices/{device_id}", status_code=204)
+def delete_device(
+    user_id: int,
+    device_id: int,
+    db: Session = Depends(get_db),
+    _: None = Depends(authorize_integration),
+) -> None:
+    user = db.query(User).filter(User.id == user_id).first()
+    device = (
+        db.query(UserDevice)
+        .filter(
+            UserDevice.id == device_id,
+            UserDevice.user_id == user_id,
+            UserDevice.status.in_(("active", "limited")),
+        )
+        .first()
+    )
+    if user is None or device is None:
+        # Одинаковый ответ для чужого, уже удалённого и несуществующего устройства.
+        raise HTTPException(status_code=404, detail="Device not found")
+    crud.unlink_user_device(db, device, subscription_owner=user)
