@@ -43,6 +43,7 @@ def test_analytics_tab_has_both_navigation_variants_and_filter_states():
     assert "За выбранный период трафика нет" in html
     assert "Не удалось загрузить аналитику" in html
     assert "Устройство</span>" in html and "Нода</span>" in html and "Трафик</span>" in html
+    assert "расход измерен на выходной ноде" not in html
 
 
 def test_names_refresh_without_rename_controls_or_sensitive_fields():
