@@ -46,6 +46,18 @@ def public_device(device: UserDevice) -> dict:
     return device_snapshot(device)
 
 
+@router.get("/users/by-username/{username}")
+def get_user_by_username(
+    username: str,
+    db: Session = Depends(get_db),
+    _: None = Depends(authorize_integration),
+):
+    user = db.query(User).filter(User.username == username).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"user_id": int(user.id), "username": str(user.username)}
+
+
 @router.get("/users/{user_id}/devices")
 def list_devices(
     user_id: int,

@@ -8,7 +8,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
@@ -61,7 +62,30 @@ def db():
     engine.dispose()
 
 
+def test_integration_resolves_username_to_panel_user_id(db, monkeypatch):
+    integration = load_integration()
+    monkeypatch.setattr(integration, "INTEGRATION_API_TOKEN", "integration-secret")
+    app = FastAPI()
+    app.include_router(integration.router)
+    app.dependency_overrides[integration.get_db] = lambda: db
+    client = TestClient(app)
+
+    response = client.get(
+        "/api/integration/v1/users/by-username/first",
+        headers={"Authorization": "Bearer integration-secret"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"user_id": 1, "username": "first"}
+
+    response = client.get(
+        "/api/integration/v1/users/by-username/missing",
+        headers={"Authorization": "Bearer integration-secret"},
+    )
+    assert response.status_code == 404
+
+
 def test_integration_auth_rename_and_ownership(db, monkeypatch):
+
     integration = load_integration()
     monkeypatch.setattr(integration, "INTEGRATION_API_TOKEN", "integration-secret")
     with pytest.raises(HTTPException) as error:
