@@ -26,7 +26,12 @@ from app.db.models import (
 from app.models.node import NodeStatus
 from app.models.user import UserResponse
 from app.services.entry_routes import collect_entry_routes
-from app.services.node_realtime import get_route_observations, set_nodes_online
+from app.services.node_realtime import (
+    get_pending_route_usages,
+    get_route_observations,
+    set_nodes_online,
+    set_pending_route_usages,
+)
 from app.utils.concurrency import get_usage_executor
 from app.utils.usage_runtime import StaleObservationError, completed_results, ready_apis, usage_state
 from app.xray.bs_limit import bs_counter_step, bs_usage_period, period_keys
@@ -515,10 +520,6 @@ def _record_user_node(params, node_id, coefficient, owners, admin_cache):
     if not DISABLE_RECORDING_NODE_USER_USAGE:
         recorded = _write_usage("user", node_id, "history", lambda: record_user_stats(params, node_id, coefficient))
         success = recorded and success
-        recorded = _write_usage(
-            "user", node_id, "device_history", lambda: record_device_stats(params, node_id, coefficient)
-        )
-        success = recorded and success
         if node_id in owners:
             recorded = _write_usage(
                 "user",
@@ -528,6 +529,47 @@ def _record_user_node(params, node_id, coefficient, owners, admin_cache):
             )
             success = recorded and success
     return success
+
+
+def route_device_usage_params(api_params, api_factors, entry_routes, observations, pending_usage=None):
+    """Отнести device-дельты Entry на Exit; неизвестное не приписывать ноде.
+
+    До access observation дельта остаётся в pending и не попадает ни на Entry,
+    ни на случайный Exit. После маршрута pending добавляется к текущей дельте.
+    """
+    route_map = {
+        (route["entry_node_id"], route["entry_inbound_tag"], route["outbound_tag"]): route["exit_node_id"]
+        for route in entry_routes
+    }
+    entry_ids = {route["entry_node_id"] for route in entry_routes}
+    pending = dict(pending_usage or {})
+    grouped: dict[int | None, dict[float, list]] = defaultdict(lambda: defaultdict(list))
+    for source_node_id, params in api_params.items():
+        coefficient = api_factors[source_node_id]
+        if source_node_id not in entry_ids:
+            grouped[source_node_id][coefficient].extend(params)
+            continue
+        for param in params:
+            if param.get("device_id") is None:
+                continue
+            identity = (str(param["uid"]), int(param["device_id"]))
+            pending_key = (source_node_id, identity)
+            observation = observations.get(pending_key)
+            if not observation:
+                pending[pending_key] = pending.get(pending_key, 0) + int(param["value"] * coefficient)
+                continue
+            target_node_id = route_map.get(
+                (source_node_id, observation["inbound_tag"], observation["outbound_tag"]),
+                source_node_id,
+            )
+            value = int(param["value"] * coefficient) + pending.pop(pending_key, 0)
+            grouped[target_node_id][1].append({**param, "value": value})
+    writes = [
+        (node_id, coefficient, params)
+        for node_id, by_coefficient in grouped.items()
+        for coefficient, params in by_coefficient.items()
+    ]
+    return writes, pending
 
 
 def has_connection_history(user: Any) -> bool:
@@ -644,10 +686,35 @@ def record_user_usages() -> None:
             entry_routes = []
         node_params = {node_id: params for node_id, params in api_params.items() if node_id is not None}
         observations = {}
+        pending_usage = {}
+        pending_identities = {}
         for entry_id in {route["entry_node_id"] for route in entry_routes}:
             identities = {identity_of(param) for param in node_params.get(entry_id, [])}
             observations.update(get_route_observations(entry_id, identities))
+            device_identities = {identity for identity in identities if identity[1] is not None}
+            pending_identities[entry_id] = device_identities
+            pending_usage.update(get_pending_route_usages(entry_id, device_identities))
         set_nodes_online(build_routed_online(node_params, failed_nodes, entry_routes, observations))
+
+        if not DISABLE_RECORDING_NODE_USER_USAGE:
+            factors = {node_id: value[1] for node_id, value in apis.items()}
+            device_writes, pending_remaining = route_device_usage_params(
+                api_params, factors, entry_routes, observations, pending_usage
+            )
+            for node_id, coefficient, params in device_writes:
+                recorded = _write_usage(
+                    "user",
+                    node_id,
+                    "device_history",
+                    lambda node=node_id, factor=coefficient, values=params: record_device_stats(values, node, factor),
+                )
+                if not recorded:
+                    tick.failed = True
+            for entry_id, identities in pending_identities.items():
+                set_pending_route_usages(
+                    entry_id,
+                    {identity: pending_remaining.get((entry_id, identity), 0) for identity in identities},
+                )
 
 
 def _record_node_total(params):

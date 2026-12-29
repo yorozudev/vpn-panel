@@ -51,6 +51,7 @@ def test_online_user_list_groups_devices_and_supports_legacy_and_unknown_users()
 class FakePipeline:
     def __init__(self, storage):
         self.storage = storage
+        self.reads = []
 
     def __enter__(self):
         return self
@@ -61,8 +62,16 @@ class FakePipeline:
     def set(self, key, value, ex=None):
         self.storage[key] = value
 
+    def get(self, key):
+        self.reads.append(key)
+
+    def delete(self, key):
+        self.storage.pop(key, None)
+
     def execute(self):
-        return []
+        rows = [self.storage.get(key) for key in self.reads]
+        self.reads.clear()
+        return rows
 
 
 class FakeRedis:
@@ -105,3 +114,18 @@ def test_redis_snapshot_stores_only_ids_and_marks_failed_collection_unavailable(
     stored = redis.storage["node_users_online_details:2"]
     assert "username" not in stored
     assert "hwid" not in stored.lower()
+
+
+def test_pending_route_usage_survives_until_route_is_recorded(monkeypatch):
+    redis = FakeRedis()
+    monkeypatch.setattr(node_realtime, "_redis", redis)
+    identity = ("42", 101)
+
+    node_realtime.set_pending_route_usages(200, {identity: 150})
+    assert node_realtime.get_pending_route_usages(200, {identity}) == {(200, identity): 150}
+    stored_key = "entry_route_pending_usage:200:42:101"
+    assert redis.storage[stored_key] == 150
+    assert "ex" not in stored_key and "hwid" not in stored_key
+
+    node_realtime.set_pending_route_usages(200, {identity: 0})
+    assert node_realtime.get_pending_route_usages(200, {identity}) == {}

@@ -66,7 +66,6 @@ def get_device_analytics(db, user_id: int, start: str = "", end: str = "") -> di
     nodes = {int(node.id): str(node.name) for node in db.query(Node).all()}
     routes = db.query(CascadeRoute).all()
     entries_by_exit: dict[int, set[str]] = {}
-    entry_node_ids = {int(route.entry_node_id) for route in routes}
     for route in routes:
         entry_name = nodes.get(int(route.entry_node_id))
         if entry_name:
@@ -79,19 +78,16 @@ def get_device_analytics(db, user_id: int, start: str = "", end: str = "") -> di
             continue
         device = device_by_id[int(usage.device_id)]
         node_id = int(usage.node_id) if usage.node_id is not None else None
-        # Cascade-счётчик на входной ноде не прибавляем к выходному: это двойной
-        # учёт одного соединения. Прямой трафик входной cascade-ноды по общему
-        # per-user counter отделить невозможно, поэтому он не выдумывается.
-        if node_id in entry_node_ids:
-            continue
         entry_names = sorted(entries_by_exit.get(node_id, ())) if node_id is not None else []
         if entry_names:
-            # На выходной ноде измеряется один поток. Если к ней ведут несколько
-            # входов, counters Xray не различают их: показываем варианты одной строкой,
-            # а не копируем байты в каждую входную ноду.
-            node_name = " / ".join(entry_names)
+            # Показываем фактический Exit, а Entry оставляем пояснением маршрута.
+            # Общий Exit нескольких входов возвращается одной строкой без копий.
+            exit_name = nodes.get(node_id, "Удалённая exit-нода")
+            node_name = f"{exit_name} — через {' / '.join(entry_names)}"
             ambiguous = len(entry_names) > 1
         else:
+            # Entry без маршрута сюда не записывается: строка означает только
+            # собственную direct-дельту этой ноды, а не fallback каскада.
             node_name = nodes.get(node_id, "Локальная нода" if node_id is None else "Удалённая нода")
             ambiguous = False
         rows.append(

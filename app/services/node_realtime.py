@@ -34,6 +34,11 @@ def _route_key(entry_node_id: int, identity: tuple[str, int | None]) -> str:
     return f"entry_route:{entry_node_id}:{uid}:{'legacy' if device_id is None else device_id}"
 
 
+def _pending_route_usage_key(entry_node_id: int, identity: tuple[str, int | None]) -> str:
+    uid, device_id = identity
+    return f"entry_route_pending_usage:{entry_node_id}:{uid}:{'legacy' if device_id is None else device_id}"
+
+
 def record_route_observations(entry_node_id: int, lines: list[str]) -> None:
     """Сохранить только identity и теги, без IP/destination из access log."""
     from app.xray.route_online import parse_access_route
@@ -81,6 +86,45 @@ def get_route_observations(entry_node_id: int, identities: set[tuple[str, int | 
         if raw:
             result[(entry_node_id, identity)] = json.loads(raw)
     return result
+
+
+def get_pending_route_usages(entry_node_id: int, identities: set[tuple[str, int | None]]) -> dict:
+    """Прочитать байты, ожидающие access-маршрута; HWID/IP здесь не хранятся."""
+    if not identities:
+        return {}
+    keys = {identity: _pending_route_usage_key(entry_node_id, identity) for identity in identities}
+    try:
+        with _redis.pipeline() as pipe:
+            for key in keys.values():
+                pipe.get(key)
+            rows = pipe.execute()
+    except RedisError as exc:
+        logger.warning("[analytics] failed to read pending Entry usage: %s", exc)
+        return {}
+    return {
+        (entry_node_id, identity): int(raw or 0)
+        for identity, raw in zip(keys, rows, strict=True)
+        if raw and int(raw) > 0
+    }
+
+
+def set_pending_route_usages(entry_node_id: int, values: dict[tuple[str, int | None], int]) -> None:
+    """Атомарно обновить остатки pending для identities текущего stats tick."""
+    if not values:
+        return
+    try:
+        with _redis.pipeline() as pipe:
+            for identity, value in values.items():
+                key = _pending_route_usage_key(entry_node_id, identity)
+                if value > 0:
+                    # Без TTL: перезапуск панели не должен терять ещё не
+                    # распределённые байты. Ключ удаляется после записи в БД.
+                    pipe.set(key, value)
+                else:
+                    pipe.delete(key)
+            pipe.execute()
+    except RedisError as exc:
+        logger.warning("[analytics] failed to store pending Entry usage: %s", exc)
 
 
 def _now() -> str:

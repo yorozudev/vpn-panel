@@ -53,8 +53,8 @@ def db():
                 UserDevice(id=11, user_id=1, hwid="hwid-1", device_model="iPhone"),
                 UserDevice(id=22, user_id=2, hwid="hwid-2", device_model="Pixel"),
                 Node(id=100, name="Direct", address="127.0.0.1", port=1, api_port=2),
-                Node(id=200, name="🇩🇪 Германия (Франкфурт)", address="127.0.0.2", port=1, api_port=2),
-                Node(id=201, name="Germany (exit)", address="127.0.0.3", port=1, api_port=2),
+                Node(id=200, name="🇷🇺 Москва", address="127.0.0.2", port=1, api_port=2),
+                Node(id=201, name="🇩🇪 Германия", address="127.0.0.3", port=1, api_port=2),
             ]
         )
         session.commit()
@@ -181,6 +181,78 @@ def test_device_stats_accumulate_current_and_previous_without_legacy(db, monkeyp
     assert row.created_at.minute == 0
 
 
+def test_device_usage_routes_entry_delta_to_observed_exit():
+    from app.jobs import record_usages
+
+    params = [{"uid": 1, "device_id": 11, "value": 100}]
+    routes = [
+        {
+            "entry_node_id": 200,
+            "exit_node_id": 201,
+            "entry_inbound_tag": "entry",
+            "outbound_tag": "CASCADE_OUT_201_exit",
+        }
+    ]
+    observations = {(200, ("1", 11)): {"inbound_tag": "entry", "outbound_tag": "CASCADE_OUT_201_exit"}}
+    writes, pending = record_usages.route_device_usage_params({200: params}, {200: 1.5}, routes, observations)
+    assert writes == [(201, 1, [{"uid": 1, "device_id": 11, "value": 150}])]
+    assert pending == {}
+
+
+def test_device_usage_supports_three_exits_and_preserves_unknown_delta_as_pending():
+    from app.jobs import record_usages
+
+    routes = [
+        {
+            "entry_node_id": 200,
+            "exit_node_id": exit_id,
+            "entry_inbound_tag": "entry",
+            "outbound_tag": f"CASCADE_OUT_{exit_id}_exit",
+        }
+        for exit_id in (201, 202, 203)
+    ]
+    params = [{"uid": 1, "device_id": device_id, "value": 100} for device_id in (11, 12, 13)]
+    observations = {
+        (200, ("1", device_id)): {
+            "inbound_tag": "entry",
+            "outbound_tag": f"CASCADE_OUT_{exit_id}_exit",
+        }
+        for device_id, exit_id in zip((11, 12, 13), (201, 202, 203), strict=True)
+    }
+    writes, pending = record_usages.route_device_usage_params({200: params}, {200: 1}, routes, observations)
+    assert {node_id for node_id, _, _ in writes} == {201, 202, 203}
+    assert pending == {}
+
+    writes, pending = record_usages.route_device_usage_params({200: params[:1]}, {200: 1}, routes, {})
+    assert writes == []
+    assert pending == {(200, ("1", 11)): 100}
+
+    observations = {(200, ("1", 11)): {"inbound_tag": "entry", "outbound_tag": "CASCADE_OUT_202_exit"}}
+    writes, pending = record_usages.route_device_usage_params(
+        {200: params[:1]}, {200: 1}, routes, observations, pending
+    )
+    assert writes == [(202, 1, [{"uid": 1, "device_id": 11, "value": 200}])]
+    assert pending == {}
+
+
+def test_device_usage_direct_observation_does_not_receive_cascade_fallback():
+    from app.jobs import record_usages
+
+    params = [{"uid": 1, "device_id": 11, "value": 100}]
+    routes = [
+        {
+            "entry_node_id": 200,
+            "exit_node_id": 201,
+            "entry_inbound_tag": "entry",
+            "outbound_tag": "CASCADE_OUT_201_exit",
+        }
+    ]
+    direct_observation = {(200, ("1", 11)): {"inbound_tag": "direct", "outbound_tag": "DIRECT"}}
+    writes, pending = record_usages.route_device_usage_params({200: params}, {200: 1}, routes, direct_observation)
+    assert writes == [(200, 1, params)]
+    assert pending == {}
+
+
 def test_direct_and_cascade_analytics_use_exit_usage_once(db):
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0, tzinfo=None)
     db.add(CascadeRoute(entry_node_id=200, exit_node_id=201, entry_inbound_tag="entry", cascade_inbound_tag="exit"))
@@ -195,12 +267,14 @@ def test_direct_and_cascade_analytics_use_exit_usage_once(db):
     )
     db.commit()
     result = get_device_analytics(db, 1, now.date().isoformat(), now.date().isoformat())
-    assert result["total_traffic"] == 350
-    assert len(result["rows"]) == 2
+    assert result["total_traffic"] == 1349
+    assert len(result["rows"]) == 3
     cascade = next(row for row in result["rows"] if row["node_id"] == 201)
-    assert cascade["node_name"] == "🇩🇪 Германия (Франкфурт)"
+    assert cascade["node_name"] == "🇩🇪 Германия — через 🇷🇺 Москва"
     assert cascade["used_traffic"] == 250 and cascade["cascade"] is True
-    assert all(row["node_id"] != 200 for row in result["rows"])
+    direct = next(row for row in result["rows"] if row["node_id"] == 200)
+    assert direct["node_name"] == "🇷🇺 Москва"
+    assert direct["used_traffic"] == 999 and direct["cascade"] is False
 
 
 def test_shared_exit_is_not_duplicated_between_entries(db):
