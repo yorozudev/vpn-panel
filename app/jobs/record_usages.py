@@ -542,6 +542,7 @@ def route_device_usage_params(api_params, api_factors, entry_routes, observation
         for route in entry_routes
     }
     entry_ids = {route["entry_node_id"] for route in entry_routes}
+    cascade_inbounds = {(route["entry_node_id"], route["entry_inbound_tag"]) for route in entry_routes}
     pending = dict(pending_usage or {})
     grouped: dict[int | None, dict[float, list]] = defaultdict(lambda: defaultdict(list))
     for source_node_id, params in api_params.items():
@@ -558,10 +559,15 @@ def route_device_usage_params(api_params, api_factors, entry_routes, observation
             if not observation:
                 pending[pending_key] = pending.get(pending_key, 0) + int(param["value"] * coefficient)
                 continue
-            target_node_id = route_map.get(
-                (source_node_id, observation["inbound_tag"], observation["outbound_tag"]),
-                source_node_id,
-            )
+            route_key = (source_node_id, observation["inbound_tag"], observation["outbound_tag"])
+            target_node_id = route_map.get(route_key)
+            if target_node_id is None and (source_node_id, observation["inbound_tag"]) in cascade_inbounds:
+                # Каскадный inbound с неизвестным outbound — это ещё не direct.
+                # Ждём полного маршрута, иначе весь трафик ошибочно попадёт на Entry
+                # и в UI объединит remark всех его inbound'ов в одну строку.
+                pending[pending_key] = pending.get(pending_key, 0) + int(param["value"] * coefficient)
+                continue
+            target_node_id = source_node_id if target_node_id is None else target_node_id
             value = int(param["value"] * coefficient) + pending.pop(pending_key, 0)
             grouped[target_node_id][1].append({**param, "value": value})
     writes = [

@@ -262,6 +262,36 @@ def test_device_usage_direct_observation_does_not_receive_cascade_fallback():
     assert pending == {}
 
 
+def test_unknown_cascade_outbound_stays_pending_instead_of_writing_entry():
+    from app.jobs import record_usages
+
+    params = [{"uid": 1, "device_id": 11, "value": 100}]
+    routes = [
+        {
+            "entry_node_id": 11,
+            "exit_node_id": exit_id,
+            "entry_inbound_tag": inbound_tag,
+            "outbound_tag": outbound_tag,
+        }
+        for inbound_tag, exit_id, outbound_tag in (
+            ("MSK_ENTRY_1", 2, "CASCADE_OUT_2_GERMANY_EXIT_1"),
+            ("MSK_ENTRY_2", 4, "CASCADE_OUT_4_FINLAND_EXIT_1"),
+            ("MSK_ENTRY_3", 6, "CASCADE_OUT_6_USA_AI_NODE"),
+        )
+    ]
+    key = (11, ("1", 11))
+    unknown = {key: {"inbound_tag": "MSK_ENTRY_1", "outbound_tag": "NOT_IN_ROUTE_CATALOG"}}
+
+    writes, pending = record_usages.route_device_usage_params({11: params}, {11: 1}, routes, unknown)
+    assert writes == []
+    assert pending == {key: 100}
+
+    observed = {key: {"inbound_tag": "MSK_ENTRY_1", "outbound_tag": "CASCADE_OUT_2_GERMANY_EXIT_1"}}
+    writes, pending = record_usages.route_device_usage_params({11: params}, {11: 1}, routes, observed, pending)
+    assert writes == [(2, 1, [{"uid": 1, "device_id": 11, "value": 200}])]
+    assert pending == {}
+
+
 def test_direct_and_cascade_analytics_use_exit_usage_once(db):
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0, tzinfo=None)
     db.add(CascadeRoute(entry_node_id=200, exit_node_id=201, entry_inbound_tag="entry", cascade_inbound_tag="exit"))
