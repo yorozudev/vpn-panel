@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.db.models import User, UserDevice
+from app.utils.device_events import device_snapshot, emit_device_change
 from config import INTEGRATION_API_TOKEN
 
 router = APIRouter(prefix="/api/integration/v1", tags=["Integration"])
@@ -42,15 +43,7 @@ class DeviceRenameRequest(BaseModel):
 
 
 def public_device(device: UserDevice) -> dict:
-    return {
-        "id": device.id,
-        "name": device.name or "",
-        "status": device.status,
-        "device_model": device.device_model or "Неизвестная модель",
-        "device_os": device.device_os or "Неизвестно",
-        "ver_os": device.ver_os or "",
-        "user_agent": device.user_agent or "",
-    }
+    return device_snapshot(device)
 
 
 @router.get("/users/{user_id}/devices")
@@ -83,7 +76,10 @@ def rename_device(
     if device is None:
         # Одинаковый ответ для чужого и несуществующего устройства.
         raise HTTPException(status_code=404, detail="Device not found")
+    before = device_snapshot(device)
     setattr(device, "name", normalize_device_name(payload.name))
     db.commit()
     db.refresh(device)
+    if before != device_snapshot(device):
+        emit_device_change("device.updated", user_id, device)
     return public_device(device)

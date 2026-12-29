@@ -68,12 +68,15 @@ def test_integration_auth_rename_and_ownership(db, monkeypatch):
         integration.authorize_integration("Bearer wrong")
     assert error.value.status_code == 403
     integration.authorize_integration("Bearer integration-secret")
+    events = []
+    monkeypatch.setattr(integration, "emit_device_change", lambda *args: events.append(args))
 
     result = integration.rename_device(1, 11, integration.DeviceRenameRequest(name="  iPhone   Ивана  "), db)
     assert result["name"] == "iPhone Ивана"
     assert result["device_model"] == "iPhone"
     assert "hwid" not in result and "vless_uuid" not in result
     assert db.get(UserDevice, 11).vless_uuid is None
+    assert events[-1][0] == "device.updated" and events[-1][1] == 1
 
     with pytest.raises(HTTPException) as error:
         integration.rename_device(1, 22, integration.DeviceRenameRequest(name="Чужой"), db)

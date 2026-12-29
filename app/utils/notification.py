@@ -1,8 +1,9 @@
 from collections import deque
 from datetime import datetime as dt
 from enum import Enum
+from uuid import uuid4
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.models.admin import Admin
 from app.models.user import UserResponse
@@ -24,6 +25,9 @@ class Notification(BaseModel):
         data_reset_by_next = "data_reset_by_next"
         subscription_revoked = "subscription_revoked"
         user_connected = "user_connected"
+        device_created = "device_created"
+        device_updated = "device_updated"
+        device_deleted = "device_deleted"
 
         reached_usage_percent = "reached_usage_percent"
         reached_days_left = "reached_days_left"
@@ -109,6 +113,15 @@ class UserSubscriptionRevoked(UserNotification):
 class UserConnected(UserNotification):
     action: Notification.Type = Notification.Type.user_connected
     user: UserResponse
+
+
+class DeviceNotification(Notification):
+    """Изменение публичной device projection для существующего webhook бота."""
+
+    event_id: str = Field(default_factory=lambda: str(uuid4()))
+    action: Notification.Type
+    user_id: int
+    device: dict
 
 
 def notify(message: Notification) -> None:

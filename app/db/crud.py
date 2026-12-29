@@ -1514,6 +1514,18 @@ def _locked_device_by_hwid(db: Session, dbuser: User, hwid: str) -> UserDevice |
 _DeviceResult = TypeVar("_DeviceResult")
 
 
+def _device_snapshot(device: UserDevice) -> dict:
+    from app.utils.device_events import device_snapshot
+
+    return device_snapshot(device)
+
+
+def _emit_device_change(event: str, user_id: int, device: UserDevice | dict) -> None:
+    from app.utils.device_events import emit_device_change
+
+    emit_device_change(event, user_id, device)
+
+
 def _run_device_transaction(db: Session, operation: Callable[[], _DeviceResult]) -> _DeviceResult:
     for attempt in range(3):
         try:
@@ -1566,10 +1578,12 @@ def _create_user_device(db: Session, dbuser: User, device: UserDeviceCreate, *, 
             raise UserDeviceAlreadyExistsError from error
         raise
     db.refresh(dbdevice)
+    _emit_device_change("device.created", cast(int, dbuser.id), _device_snapshot(dbdevice))
     return dbdevice
 
 
 def update_user_device(db: Session, dbdevice: UserDevice, device: UserDeviceUpdate) -> UserDevice:
+    before = _device_snapshot(dbdevice)
     if device.hwid is not None:
         dbdevice.hwid = device.hwid
     if device.device_os is not None:
@@ -1582,26 +1596,35 @@ def update_user_device(db: Session, dbdevice: UserDevice, device: UserDeviceUpda
         dbdevice.user_agent = device.user_agent
     db.commit()
     db.refresh(dbdevice)
+    if before != _device_snapshot(dbdevice):
+        _emit_device_change("device.updated", cast(int, dbdevice.user_id), _device_snapshot(dbdevice))
     return dbdevice
 
 
 def revoke_user_device(db: Session, dbdevice: UserDevice) -> None:
     """Старый внутренний API форка: окончательный отзыв устройства."""
+    was_registered = dbdevice.status in ("active", "limited")
     dbdevice.status = "revoked"
     dbdevice.last_seen = datetime.utcnow()
     db.add(dbdevice)
     db.commit()
+    if was_registered:
+        _emit_device_change("device.deleted", cast(int, dbdevice.user_id), _device_snapshot(dbdevice))
 
 
 def unlink_user_device(db: Session, dbdevice: UserDevice, *, subscription_owner: User | None = None) -> None:
     if subscription_owner is not None:
         _LinkGeneration.capture(subscription_owner).lock_and_check(db, subscription_owner)
-    (
+    removed = (
         db.query(UserDevice)
         .filter(UserDevice.id == dbdevice.id, UserDevice.status.in_(("active", "limited")))
         .update({"status": "unlinked", "last_seen": datetime.utcnow()}, synchronize_session=False)
     )
     db.commit()
+    if removed:
+        snapshot = _device_snapshot(dbdevice)
+        snapshot["status"] = "unlinked"
+        _emit_device_change("device.deleted", cast(int, dbdevice.user_id), snapshot)
 
 
 def _update_device_metadata(
@@ -1740,6 +1763,7 @@ def _register_subscription_device(
         dbdevice = _locked_device_by_hwid(db, dbuser, lookup_hwid)
     else:
         dbdevice, over_limit = incumbent
+    before = _device_snapshot(dbdevice) if dbdevice is not None else None
     inserted = False
     if dbdevice is None:
         dbdevice = UserDevice(
@@ -1790,6 +1814,12 @@ def _register_subscription_device(
             dbdevice.linked_at = datetime.utcnow()
         dbdevice.status = "limited" if full_stub else "active"
     db.commit()
+    after = _device_snapshot(dbdevice)
+    previous_status = before["status"] if before else None
+    if after["status"] in ("active", "limited") and previous_status not in ("active", "limited"):
+        _emit_device_change("device.created", cast(int, dbuser.id), after)
+    elif before != after:
+        _emit_device_change("device.updated", cast(int, dbuser.id), after)
     return DeviceRegistration(over_limit=over_limit, full_stub=full_stub)
 
 
