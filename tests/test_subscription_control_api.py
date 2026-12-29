@@ -20,8 +20,10 @@ sys.modules["app.routers"] = _routers_stub
 _subscription_router_stub = types.ModuleType("app.routers.subscription")
 for _name in (
     "revoke_subscription_device",
+    "user_get_analytics",
     "user_get_usage",
     "user_subscription",
+    "user_subscription_devices",
     "user_subscription_info",
     "user_subscription_with_client_type",
 ):
@@ -109,6 +111,12 @@ def test_info_usage_and_revoke_delegate_to_current_logic(monkeypatch):
     monkeypatch.setattr(control, "user_get_usage", lambda **kwargs: {"usages": [], "username": "u"})
     assert control.control_usage(payload(start="2026-01-01"), db=object(), _=None)["username"] == "u"
 
+    monkeypatch.setattr(control, "user_subscription_devices", lambda **kwargs: {"devices": [{"id": 7, "name": "Mac"}]})
+    assert control.control_devices(payload(), db=object(), _=None)["devices"][0]["name"] == "Mac"
+
+    monkeypatch.setattr(control, "user_get_analytics", lambda **kwargs: {"rows": [], "total_traffic": 0})
+    assert control.control_analytics(payload(start="2026-01-01"), db=object(), _=None)["total_traffic"] == 0
+
     captured = {}
 
     def fake_revoke(**kwargs):
@@ -136,6 +144,7 @@ def test_catalog_contains_tokens_and_active_device_metadata_only(monkeypatch):
         device_os="iOS",
         ver_os="26.0",
         device_model="iPhone",
+        name="iPhone Ивана",
         user_agent="Happ/1.0",
         status="active",
         vless_uuid="must-not-be-exported",
@@ -181,6 +190,7 @@ def test_catalog_contains_tokens_and_active_device_metadata_only(monkeypatch):
                     "device_os": "iOS",
                     "ver_os": "26.0",
                     "device_model": "iPhone",
+                    "name": "iPhone Ивана",
                     "user_agent": "Happ/1.0",
                     "vless_uuid_expires_at": expires.isoformat(),
                 }

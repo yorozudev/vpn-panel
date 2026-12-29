@@ -260,6 +260,7 @@ def test_page_devices_json_escapes_html_and_preserves_metadata(db, monkeypatch, 
         {
             "id": device.id,
             "status": status,
+            "name": "",
             "device_model": metadata,
             "device_os": metadata,
             "ver_os": metadata,

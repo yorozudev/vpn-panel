@@ -8,6 +8,7 @@ from . import (
     bot,
     bot_access,
     core,
+    device_integration,
     haproxy_pilot,
     home,
     managed,
@@ -34,6 +35,7 @@ routers: list[APIRouter] = [
     bot.router,
     bot_access.router,  # type: ignore[has-type]
     core.router,
+    device_integration.router,
     managed.router,  # type: ignore[has-type]
     node.router,
     settings.router,  # type: ignore[has-type]

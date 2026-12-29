@@ -480,6 +480,8 @@ class UserDevice(Base):
     device_os = Column(String(64), nullable=True)
     ver_os = Column(String(64), nullable=True)
     device_model = Column(String(128), nullable=True)
+    # Пользовательское имя из внешнего бота/кабинета. Не участвует в Xray identity.
+    name = Column(String(64), nullable=True)
     user_agent = Column(String(512), nullable=True)
     # Последний IP, с которого устройство запрашивало /sub (NPVPN-2148); IP наших нод не пишется.
     last_ip = Column(String(45), nullable=True)
@@ -891,6 +893,31 @@ class NodeUserUsage(Base):
     # трафик. created_at округлён до часа и потому не отличает «сидит сейчас»
     # от «пинганул 55 минут назад» — дашборд присутствия смотрит сюда (NPVPN-1966).
     last_seen_at = Column(DateTime, nullable=True, default=None)
+
+
+class NodeDeviceUsage(Base):
+    """Почасовой расход устройства на ноде из уже собранного Xray snapshot.
+
+    Это отдельная история для страницы подписки: NodeUserUsage и BS-счётчики
+    не меняются. Предыдущий UUID имеет тот же device_id и попадает в ту же строку.
+    """
+
+    __tablename__ = "node_device_usages"
+    __table_args__ = (
+        UniqueConstraint("created_at", "device_id", "node_id", name="uq_node_device_usage_hour"),
+        Index("ix_node_device_usage_device_created", "device_id", "created_at"),
+        Index("ix_node_device_usage_created", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    created_at = Column(DateTime, nullable=False)
+    device_id = Column(Integer, ForeignKey("user_devices.id", ondelete="CASCADE"), nullable=False)
+    node_id = Column(Integer, ForeignKey("nodes.id", ondelete="CASCADE"), nullable=True)
+    used_traffic = Column(BigInteger, nullable=False, default=0, server_default=text("0"))
+    last_seen_at = Column(DateTime, nullable=True, default=None)
+
+    device = relationship("UserDevice", passive_deletes=True)
+    node = relationship("Node", passive_deletes=True)
 
 
 class NodeUserBsUsage(Base):

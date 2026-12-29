@@ -20,6 +20,7 @@ from app.subscription.address_context import collect_rotation_periods
 from app.subscription.address_context_builder import build_address_context
 from app.subscription.bot_settings import resolve_bot_settings
 from app.subscription.bs_context_builder import build_bs_context, load_bs_usage_suffix
+from app.subscription.device_analytics import get_device_analytics
 from app.subscription.headers import build_content_disposition, get_routing_header
 from app.subscription.not_found import render_not_found
 from app.subscription.page import build_subscription_page_context
@@ -391,6 +392,37 @@ def user_subscription(
     return render_subscription(db, ctx, plan)
 
 
+@router.get("/{token}/devices", include_in_schema=False)
+def user_subscription_devices(
+    dbuser: UserResponse = Depends(get_validated_sub),
+    db: Session = Depends(get_db),
+):
+    """Безопасная read-model для живого обновления имён; HWID и UUID не отдаются."""
+    return {
+        "devices": [
+            {
+                "id": device.id,
+                "name": device.name or "",
+                "device_model": device.device_model or "Неизвестная модель",
+                "device_os": device.device_os or "Неизвестно",
+                "ver_os": device.ver_os or "",
+                "user_agent": device.user_agent or "",
+            }
+            for device in crud.get_user_registered_devices(db, cast(User, dbuser))
+        ]
+    }
+
+
+@router.get("/{token}/analytics", include_in_schema=False)
+def user_get_analytics(
+    dbuser: UserResponse = Depends(get_validated_sub),
+    start: str = "",
+    end: str = "",
+    db: Session = Depends(get_db),
+):
+    return get_device_analytics(db, cast(int, dbuser.id), start, end)
+
+
 @router.get("/{token}/devices/{device_id}/revoke", include_in_schema=False)
 @router.post("/{token}/devices/{device_id}/revoke", include_in_schema=False)
 def revoke_subscription_device(
@@ -509,7 +541,7 @@ def subscription_empty_token(request: Request, rest: str, db: Session = Depends(
 
 
 # Адреса после /sub/<токен>/, у которых есть что отдать: на них ведёт снятие слеша
-_SUFFIXES_WITH_ROUTE = frozenset(client_config) | {"info", "usage"}
+_SUFFIXES_WITH_ROUTE = frozenset(client_config) | {"info", "usage", "devices", "analytics"}
 
 
 # Последним: только то, что не подошло ни под один адрес выше

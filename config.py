@@ -80,6 +80,10 @@ SUBSCRIPTION_LEGACY_SECRET_KEYS = config(
 # полностью отключает API; административный JWT и JWT subscription secret сюда не передаются.
 SUBSCRIPTION_CONTROL_SECRET = config("SUBSCRIPTION_CONTROL_SECRET", default="")
 
+# Независимый server-to-server API для собственного бота и будущего веб-кабинета.
+# Не связан с npvpn Bot Access. Пустое значение полностью отключает endpoints.
+INTEGRATION_API_TOKEN = config("INTEGRATION_API_TOKEN", default="")
+
 CUSTOM_TEMPLATES_DIRECTORY = config("CUSTOM_TEMPLATES_DIRECTORY", default=None)
 SUBSCRIPTION_PAGE_TEMPLATE = config("SUBSCRIPTION_PAGE_TEMPLATE", default="subscription/index.html")
 HOME_PAGE_TEMPLATE = config("HOME_PAGE_TEMPLATE", default="home/index.html")

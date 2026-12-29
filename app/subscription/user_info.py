@@ -15,6 +15,7 @@ def devices_json(devices) -> str:
             {
                 "id": device.id,
                 "status": device.status,
+                "name": getattr(device, "name", None) or "",
                 "device_model": device.device_model or "Неизвестная модель",
                 "device_os": device.device_os or "Неизвестно",
                 "ver_os": device.ver_os or "",

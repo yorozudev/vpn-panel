@@ -21,8 +21,10 @@ from app.db.crud import ensure_subscription_token
 from app.dependencies import get_validated_sub
 from app.routers.subscription import (
     revoke_subscription_device,
+    user_get_analytics,
     user_get_usage,
     user_subscription,
+    user_subscription_devices,
     user_subscription_info,
     user_subscription_with_client_type,
 )
@@ -146,6 +148,7 @@ def control_catalog(
                 "device_os": device.device_os,
                 "ver_os": device.ver_os,
                 "device_model": device.device_model,
+                "name": device.name,
                 "user_agent": device.user_agent,
                 "vless_uuid_expires_at": _isoformat(device.vless_uuid_expires_at),
             }
@@ -216,6 +219,26 @@ def control_usage(
 ):
     dbuser = get_validated_sub(payload.token, db)
     return user_get_usage(dbuser=dbuser, start=payload.start, end=payload.end, db=db)
+
+
+@router.post("/devices")
+def control_devices(
+    payload: ControlRequest,
+    db: Session = Depends(get_db),
+    _: None = Depends(authorize_control),
+):
+    dbuser = get_validated_sub(payload.token, db)
+    return user_subscription_devices(dbuser=dbuser, db=db)
+
+
+@router.post("/analytics")
+def control_analytics(
+    payload: ControlRequest,
+    db: Session = Depends(get_db),
+    _: None = Depends(authorize_control),
+):
+    dbuser = get_validated_sub(payload.token, db)
+    return user_get_analytics(dbuser=dbuser, start=payload.start, end=payload.end, db=db)
 
 
 @router.post("/revoke")

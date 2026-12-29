@@ -12,7 +12,17 @@ from sqlalchemy.sql.dml import Insert
 
 from app import logger, scheduler, xray
 from app.db import GetDB, crud
-from app.db.models import Admin, BotBsDaily, Node, NodeUsage, NodeUserBsUsage, NodeUserUsage, System, User
+from app.db.models import (
+    Admin,
+    BotBsDaily,
+    Node,
+    NodeDeviceUsage,
+    NodeUsage,
+    NodeUserBsUsage,
+    NodeUserUsage,
+    System,
+    User,
+)
 from app.models.node import NodeStatus
 from app.models.user import UserResponse
 from app.services.entry_routes import collect_entry_routes
@@ -116,6 +126,57 @@ def record_user_stats(params: list, node_id: int | None, consumption_factor: flo
             )
         )
         safe_execute(db, stmt, params)
+
+
+def record_device_stats(params: list, node_id: int | None, consumption_factor: float = 1):
+    """Сохранить device_id из текущего snapshot без дополнительных обращений к Xray."""
+    values = [
+        {"uid": int(p["uid"]), "device_id": int(p["device_id"]), "b_device_id": int(p["device_id"]), "value": int(p["value"])}
+        for p in params
+        if p.get("device_id") is not None and int(p.get("value") or 0) > 0
+    ]
+    if not values:
+        return
+
+    now = datetime.utcnow()
+    created_at = datetime.fromisoformat(now.strftime("%Y-%m-%dT%H:00:00"))
+    with GetDB() as db:
+        # Как и NodeUserUsage, строка часа создаётся заранее. INSERT IGNORE
+        # защищает MySQL от параллельных writer'ов; legacy без device_id сюда не попадает.
+        select_stmt = select(NodeDeviceUsage.device_id, NodeDeviceUsage.node_id).where(
+            and_(NodeDeviceUsage.created_at == created_at, NodeDeviceUsage.node_id == node_id)
+        )
+        existing = {(int(row.device_id), row.node_id) for row in db.execute(select_stmt)}
+        to_insert = [
+            {"device_id": value["device_id"], "b_device_id": value["device_id"]}
+            for value in values
+            if (value["device_id"], node_id) not in existing
+        ]
+        if to_insert:
+            stmt = insert(NodeDeviceUsage).values(
+                device_id=bindparam("b_device_id"),
+                created_at=created_at,
+                node_id=node_id,
+                used_traffic=0,
+                last_seen_at=now,
+            )
+            safe_execute(db, stmt, to_insert)
+
+        stmt = (
+            update(NodeDeviceUsage)
+            .values(
+                used_traffic=NodeDeviceUsage.used_traffic + bindparam("value") * consumption_factor,
+                last_seen_at=now,
+            )
+            .where(
+                and_(
+                    NodeDeviceUsage.device_id == bindparam("b_device_id"),
+                    NodeDeviceUsage.node_id == node_id,
+                    NodeDeviceUsage.created_at == created_at,
+                )
+            )
+        )
+        safe_execute(db, stmt, values)
 
 
 def record_bot_bs_daily(db, node_id: int, deltas: dict[int, int], day: date, billable: bool = True) -> None:
@@ -448,6 +509,10 @@ def _record_user_node(params, node_id, coefficient, owners, admin_cache):
     if not DISABLE_RECORDING_NODE_USER_USAGE:
         recorded = _write_usage("user", node_id, "history", lambda: record_user_stats(params, node_id, coefficient))
         success = recorded and success
+        recorded = _write_usage(
+            "user", node_id, "device_history", lambda: record_device_stats(params, node_id, coefficient)
+        )
+        success = recorded and success
         if node_id in owners:
             recorded = _write_usage(
                 "user",
@@ -632,24 +697,27 @@ def cleanup_node_user_usages():
     if NODE_USER_USAGE_RETENTION_DAYS <= 0:
         return
     cutoff = datetime.utcnow() - timedelta(days=NODE_USER_USAGE_RETENTION_DAYS)
+    deleted_by_table = {}
     with GetDB() as db:
-        if db.bind.name == "mysql":
-            result = db.execute(
-                text("DELETE FROM node_user_usages WHERE created_at < :cutoff LIMIT :batch_size"),
-                {"cutoff": cutoff, "batch_size": NODE_USER_USAGE_CLEANUP_BATCH_SIZE},
-            )
-        else:
-            result = db.execute(
-                text(
-                    "DELETE FROM node_user_usages WHERE id IN "
-                    "(SELECT id FROM node_user_usages WHERE created_at < :cutoff LIMIT :batch_size)"
-                ),
-                {"cutoff": cutoff, "batch_size": NODE_USER_USAGE_CLEANUP_BATCH_SIZE},
-            )
+        for table in ("node_user_usages", "node_device_usages"):
+            if db.bind.name == "mysql":
+                result = db.execute(
+                    text(f"DELETE FROM {table} WHERE created_at < :cutoff LIMIT :batch_size"),
+                    {"cutoff": cutoff, "batch_size": NODE_USER_USAGE_CLEANUP_BATCH_SIZE},
+                )
+            else:
+                result = db.execute(
+                    text(
+                        f"DELETE FROM {table} WHERE id IN "
+                        f"(SELECT id FROM {table} WHERE created_at < :cutoff LIMIT :batch_size)"
+                    ),
+                    {"cutoff": cutoff, "batch_size": NODE_USER_USAGE_CLEANUP_BATCH_SIZE},
+                )
+            deleted_by_table[table] = result.rowcount
         db.commit()
-        deleted = result.rowcount
-    if deleted > 0:
-        logger.info(f"[cleanup] deleted {deleted} rows from node_user_usages (cutoff={cutoff})")
+    for table, deleted in deleted_by_table.items():
+        if deleted > 0:
+            logger.info(f"[cleanup] deleted {deleted} rows from {table} (cutoff={cutoff})")
 
 
 scheduler.add_job(
